@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 9 Oct 2026 06:48:26 +0000
+Subject: [PATCH 09/33] latent-mopd: SATS from the routed teacher with a
+ crossfaded weight
+
+Without a retention teacher the routed domain teacher now computes the SATS targets (use_sats_distillation in its meta_info), so SATS can replace the representation channel of Latent-MOPD. sats_coef_decay_steps scales the SATS term by max(0, 1 - u / steps) on the active teacher's clock, like rep_coef_decay_steps; once the weight is zero the trainer sends sats_active=False and neither the teacher nor the actor computes SATS. The SATS targets stay out of the compute_distillation_reward dispatch. With a retention teacher nothing changes.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 15 +++++++++++++--
+ verl/verl/workers/actor/dp_actor.py  |  7 ++++++-
+ verl/verl/workers/config/actor.py    |  2 ++
+ 3 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 85e1a2e..7d4772b 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1138,6 +1138,10 @@ class RayPPOTrainer:
+                     rep_decay = int(self.config.actor_rollout_ref.actor.get("rep_coef_decay_steps", 0) or 0)
+                     if use_rep_distillation and active_domain is not None and 0 < rep_decay <= teacher_updates[active_domain]:
+                         use_rep_distillation = False
++                    sats_decay = int(self.config.actor_rollout_ref.actor.get("sats_coef_decay_steps", 0) or 0)
++                    sats_active = self.config.actor_rollout_ref.actor.get("use_sats_distillation", False) and not (
++                        active_domain is not None and 0 < sats_decay <= teacher_updates[active_domain]
++                    )
+                     use_att_distillation = self.config.actor_rollout_ref.actor.get("use_att_distillation", False)
+                     rep_distillation_only = self.config.actor_rollout_ref.actor.get("rep_distillation_only", False)
+                     reward_extra_infos_dict: dict[str, list] = {}
+@@ -1167,8 +1171,8 @@ class RayPPOTrainer:
+                             batch.meta_info["is_plot"] = self.config.trainer.get("is_plot", False)
+                             if active_domain is not None:
+                                 batch.meta_info["teacher_idx"] = teacher_domains.index(active_domain)
+-                            if retain_idx is not None:
+-                                batch.meta_info["use_sats_distillation"] = False
++                            batch.meta_info["use_sats_distillation"] = sats_active and retain_idx is None
++                            batch.meta_info["sats_active"] = sats_active
+                             batch.meta_info["log_prob_top_k"] = top_k
+                             batch.meta_info["top_k_strategy"] = strategy
+                             batch.meta_info["kl_estimator"] = kl_estimator
+@@ -1232,9 +1236,16 @@ class RayPPOTrainer:
+                                 # compute_distillation_reward computes S_on_T and then rm_scores.
+                                 with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
+                                     held = {key: batch.batch.pop(key) for key in ("teacher_last_hidden_repr",) if key in batch.batch.keys()}
++                                    held_non_tensor = {}
++                                    if self.config.actor_rollout_ref.actor.get("use_sats_distillation", False):
++                                        from sats_oprd.integration import TEACHER_KEY
++
++                                        if TEACHER_KEY in batch.non_tensor_batch:
++                                            held_non_tensor[TEACHER_KEY] = batch.non_tensor_batch.pop(TEACHER_KEY)
+                                     distillation_output = self.actor_rollout_wg.compute_distillation_reward(batch)
+                                     for key, value in held.items():
+                                         batch.batch[key] = value
++                                    batch.non_tensor_batch.update(held_non_tensor)
+                                     batch = batch.union(distillation_output)
+                                 if retain_idx is not None:
+                                     with marked_timer("retain_reward", timing_raw, color="orange"):
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index fdb38c1..2a0ac4a 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1125,7 +1125,7 @@ class DataParallelPPOActor(BasePPOActor):
+         # Single-layer modes ("last", "emb", "first_1") keep the 3D repr; only true
+         # multi-layer modes stack to (B, L, K, D) where size(1) is the layer count.
+         multi_layer_rep = rep_layers_is_multi(rep_distillation_layers)
+-        use_sats_distillation = self.config.get("use_sats_distillation", False)
++        use_sats_distillation = self.config.get("use_sats_distillation", False) and data.meta_info.get("sats_active", True)
+         if use_sats_distillation:
+             from sats_oprd.config import SatsConfig
+             from sats_oprd.integration import REGION_KEY, TEACHER_KEY, build_capture, student_loss
+@@ -1700,6 +1700,11 @@ class DataParallelPPOActor(BasePPOActor):
+                         total_loss = att_term if total_loss is None else total_loss + att_term
+                     if sats_loss is not None:
+                         sats_term = sats_loss * sats_cfg.coef
++                        sats_decay = int(self.config.get("sats_coef_decay_steps", 0) or 0)
++                        if sats_decay > 0:
++                            _ss = max(0.0, 1.0 - float(getattr(self, "_sched_step", 0)) / float(sats_decay))
++                            sats_term = sats_term * _ss
++                            micro_batch_metrics["actor/sats_coef_scale"] = _ss
+                         total_loss = sats_term if total_loss is None else total_loss + sats_term
+ 
+                     (total_loss * loss_scale_factor).backward()
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 0de2254..d146587 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -108,6 +108,7 @@ class ActorConfig(BaseConfig):
+         att_distillation_temperature (float): Softmax temperature for KL attention distillation.
+         use_sats_distillation (bool): Whether to add the SATS region-pooled attention transfer loss.
+         sats_* : SATS knobs; ``None`` keeps the default of ``sats_oprd.config.SatsConfig``.
++        sats_coef_decay_steps (int): SATS weight falls linearly from 1 to 0 over this many updates of the active teacher; 0 keeps it constant.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -185,6 +186,7 @@ class ActorConfig(BaseConfig):
+     sats_loss: Optional[str] = None
+     sats_chunk: Optional[int] = None
+     sats_head_groups: Optional[int] = None
++    sats_coef_decay_steps: int = 0
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1

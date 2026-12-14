@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sat, 17 Oct 2026 10:23:59 +0000
+Subject: [PATCH 23/33] latent-mopd: value-relation term from
+ sats_value_relation, balanced as the second split term
+
+---
+ verl/verl/workers/actor/dp_actor.py | 43 ++++++++++++++++++++++-------
+ verl/verl/workers/config/actor.py   |  3 +-
+ verl/verl/workers/fsdp_workers.py   | 16 +++++++++--
+ 3 files changed, 48 insertions(+), 14 deletions(-)
+
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 6383f01..cbec4e3 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1154,13 +1154,14 @@ class DataParallelPPOActor(BasePPOActor):
+         multi_layer_rep = rep_layers_is_multi(rep_distillation_layers)
+         use_sats_distillation = self.config.get("use_sats_distillation", False) and data.meta_info.get("sats_active", True)
+         if use_sats_distillation:
+-            from sats_oprd.integration import REGION_KEY, TEACHER_KEY, actor_config, build_capture, student_loss
++            from sats_oprd.integration import REGION_KEY, TEACHER_KEY, TEACHER_VREL_KEY, actor_config, build_capture, student_loss, student_vrel_loss
+ 
+             sats_cfg = actor_config(self.config, data.meta_info)
+             if getattr(self, "_sats_capture", None) is None:
+                 if self.use_ulysses_sp:
+                     raise ValueError("SATS distillation needs ulysses_sequence_parallel_size=1")
+                 self._sats_capture = build_capture(self.actor_module, sats_cfg)
++        use_vrel_distillation = use_sats_distillation and sats_cfg.value_relation
+ 
+         aux_grad_ratio = float(self.config.get("aux_grad_ratio", 0) or 0)
+         aux_grad_probe_scale = float(self.config.get("aux_grad_probe_scale", 0) or 0)
+@@ -1175,9 +1176,12 @@ class DataParallelPPOActor(BasePPOActor):
+             if any(int(self.config.get(k, 0) or 0) for k in ("rep_coef_decay_steps", "token_coef_ramp_steps", "sats_coef_decay_steps")):
+                 raise ValueError("aux_grad_ratio needs constant term weights: set the crossfade and decay steps to 0")
+         step_rep_distillation, step_sats_distillation = use_rep_distillation, use_sats_distillation
+-        split_aux = balance_aux and bool(self.config.get("aux_grad_split", False)) and use_rep_distillation and use_sats_distillation
++        if use_vrel_distillation and (not balance_aux or use_rep_distillation):
++            raise ValueError("sats_value_relation needs aux_grad_ratio and no rep term")
++        split_aux = balance_aux and bool(self.config.get("aux_grad_split", False)) and use_sats_distillation and (use_rep_distillation or use_vrel_distillation)
+         if split_aux and (aux_grad_ratio < 1 or aux_grad_probe_scale > 0):
+             raise ValueError("aux_grad_split needs aux_grad_ratio >= 1 and no aux_grad_probe_scale")
++        second_term = "vrel" if use_vrel_distillation else "rep"
+ 
+         if data.meta_info.get("teacher_targets_local", False):
+             from verl.utils import teacher_target_cache
+@@ -1189,6 +1193,8 @@ class DataParallelPPOActor(BasePPOActor):
+                 from sats_oprd.integration import object_array
+ 
+                 data.non_tensor_batch[TEACHER_KEY] = object_array(teacher_target_cache.take(indices, "sats"))
++            if use_vrel_distillation:
++                data.non_tensor_batch[TEACHER_VREL_KEY] = object_array(teacher_target_cache.take(indices, "vrel"))
+             teacher_target_cache.clear()
+ 
+         select_keys = [
+@@ -1243,6 +1249,8 @@ class DataParallelPPOActor(BasePPOActor):
+         non_tensor_select_keys = ["multi_modal_inputs"] if has_multi_modal_inputs else []
+         if use_sats_distillation:
+             non_tensor_select_keys.append(TEACHER_KEY)
++        if use_vrel_distillation:
++            non_tensor_select_keys.append(TEACHER_VREL_KEY)
+ 
+         data = data.select(batch_keys=select_keys, non_tensor_batch_keys=non_tensor_select_keys)
+ 
+@@ -1268,20 +1276,22 @@ class DataParallelPPOActor(BasePPOActor):
+                 params = [p for group in self.actor_optimizer.param_groups for p in group["params"]]
+                 main_grads = None
+ 
+-                phases = ("main", "sats", "rep") if split_aux else ("main", "aux") if balance_aux else (None,)
++                phases = ("main", "sats", second_term) if split_aux else ("main", "aux") if balance_aux else (None,)
+                 main_sq = None
+                 for phase, micro_batch in [(ph, mb) for ph in phases for mb in micro_batches]:
+                     if phase != "main" and phase is not None and main_grads is None:
+                         main_grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
+                         self.actor_optimizer.zero_grad(set_to_none=False)
+-                    if phase == "rep" and main_sq is None:
++                    if phase == second_term and split_aux and main_sq is None:
+                         stats = grad_stats(main_grads, [p.grad for p in params], group=self.actor_module.process_group)
+                         main_sq = stats[0].clone()
+                         _, coef, balance_metrics = balance_coef(stats, aux_grad_ratio)
+                         main_grads = fold_into_main(params, main_grads, coef)
+                         append_to_dict(metrics, term_metrics(balance_metrics, "sats"))
+                     use_rep_distillation = step_rep_distillation and phase in (None, "aux", "rep")
+-                    use_sats_distillation = step_sats_distillation and phase in (None, "aux", "sats")
++                    use_sats_distillation = step_sats_distillation and phase in (None, "aux", "sats", "vrel")
++                    use_attention_term = use_sats_distillation and phase != "vrel"
++                    use_vrel_term = use_vrel_distillation and phase in ("aux", "vrel")
+                     micro_batch = micro_batch.to(get_device_id())
+                     micro_batch_metrics = {}
+                     model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
+@@ -1312,6 +1322,7 @@ class DataParallelPPOActor(BasePPOActor):
+                     sats_anchor = None
+                     sats_term = None
+                     aux_rep_term = None
++                    vrel_term = None
+                     sats_recording = self._sats_capture.recording() if use_sats_distillation else nullcontext()
+                     with grad_ckpt_ctx, sats_recording:
+                         if not rep_distillation_only:
+@@ -1746,7 +1757,19 @@ class DataParallelPPOActor(BasePPOActor):
+                         if use_sats_distillation and not self._sats_capture.has_data():
+                             sats_anchor = self._forward_response_hidden_repr(model_inputs)
+ 
+-                    if use_sats_distillation:
++                    if use_vrel_term:
++                        vrel_term, vrel_metrics = student_vrel_loss(
++                            self._sats_capture,
++                            model_inputs,
++                            sats_cfg,
++                            packed=self.use_remove_padding,
++                            anchor=sats_anchor,
++                            keep=use_attention_term,
++                        )
++                        micro_batch_metrics.update(vrel_metrics)
++                        micro_batch_metrics["actor/vrel_loss"] = vrel_term.detach().item() * loss_scale_factor
++
++                    if use_attention_term:
+                         sats_loss, sats_metrics = student_loss(
+                             self._sats_capture,
+                             model_inputs,
+@@ -1761,7 +1784,7 @@ class DataParallelPPOActor(BasePPOActor):
+                             sats_coef = float(data.meta_info.get("sats_coef", sats_cfg.coef))
+                         micro_batch_metrics["actor/sats_coef"] = sats_coef
+ 
+-                    if policy_loss is None and att_loss is None and sats_loss is None:
++                    if policy_loss is None and att_loss is None and sats_loss is None and vrel_term is None:
+                         raise ValueError(
+                             "No loss computed: enable use_rep_distillation, use_att_distillation, "
+                             "use_sats_distillation, or policy gradient training."
+@@ -1781,7 +1804,7 @@ class DataParallelPPOActor(BasePPOActor):
+                     if phase == "main":
+                         total_loss = policy_loss
+                     elif phase is not None:
+-                        aux_terms = [t for t in (aux_rep_term, sats_term) if t is not None]
++                        aux_terms = [t for t in (aux_rep_term, sats_term, vrel_term) if t is not None]
+                         if not aux_terms:
+                             raise ValueError("aux_grad_ratio is set but this micro-batch has no rep or SATS term")
+                         total_loss = sum(aux_terms[1:], aux_terms[0]) + 0.0 * policy_loss
+@@ -1789,7 +1812,7 @@ class DataParallelPPOActor(BasePPOActor):
+                     (total_loss * loss_scale_factor).backward()
+ 
+                     if phase is not None and phase != "main":
+-                        micro_batch_metrics = {k: v for k, v in micro_batch_metrics.items() if k.startswith(("rep/", "sats/", "actor/rep", "actor/sats"))}
++                        micro_batch_metrics = {k: v for k, v in micro_batch_metrics.items() if k.startswith(("rep/", "sats/", "vrel/", "actor/rep", "actor/sats", "actor/vrel"))}
+                     append_to_dict(metrics, micro_batch_metrics)
+ 
+                 if balance_aux:
+@@ -1798,7 +1821,7 @@ class DataParallelPPOActor(BasePPOActor):
+                         stats[0] = main_sq
+                     main_scale, coef, balance_metrics = balance_coef(stats, aux_grad_ratio)
+                     if split_aux:
+-                        balance_metrics = {k: v for k, v in balance_metrics.items() if "aux" not in k} | term_metrics(balance_metrics, "rep")
++                        balance_metrics = {k: v for k, v in balance_metrics.items() if "aux" not in k} | term_metrics(balance_metrics, second_term)
+                     if aux_grad_probe_scale > 0:
+                         main_scale, coef = aux_grad_probe_scale, 0.0
+                         balance_metrics.update({"actor/main_grad_scale": main_scale, "actor/aux_grad_coef": coef})
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index e1c57f6..ae56db9 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -115,7 +115,7 @@ class ActorConfig(BaseConfig):
+         sats_balance_ratio (float): When positive, each micro-batch's SATS coefficient is |policy loss| / (ratio * SATS loss), replacing ``sats_coef`` and ``sats_coef_by_domain``.
+         aux_grad_ratio (float): When positive, the rep and SATS terms are accumulated in a second pass and scaled so their gradient norm is 1/ratio of the policy gradient's, before clipping; below 1 the policy gradient is scaled by ratio and the auxiliary gradient takes the policy gradient's norm.
+         aux_grad_probe_scale (float): When positive with aux_grad_ratio, the auxiliary gradient is measured but not applied and the policy gradient of those steps is scaled by this value.
+-        aux_grad_split (bool): With aux_grad_ratio and both rep and SATS terms on a step, each term's gradient is scaled to the policy gradient's norm on its own (SATS first) before the three are summed.
++        aux_grad_split (bool): With aux_grad_ratio, SATS and a second term (rep, or the value relation of sats_value_relation) on a step, each term's gradient is scaled to the policy gradient's norm on its own (SATS first) before the three are summed.
+         aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
+     """
+ 
+@@ -197,6 +197,7 @@ class ActorConfig(BaseConfig):
+     sats_sample_queries: Optional[int] = None
+     sats_sample_seed: Optional[int] = None
+     sats_seekr_heads: Optional[str] = None
++    sats_value_relation: Optional[bool] = None
+     sats_coef_decay_steps: int = 0
+     sats_coef_by_domain: Optional[dict[str, float]] = None
+     sats_follows_token_ramp: bool = False
+diff --git a/verl/verl/workers/fsdp_workers.py b/verl/verl/workers/fsdp_workers.py
+index 4825457..e6db07c 100644
+--- a/verl/verl/workers/fsdp_workers.py
++++ b/verl/verl/workers/fsdp_workers.py
+@@ -2738,13 +2738,15 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                 build_capture,
+                 object_array,
+                 restore_order,
+-                teacher_sats,
++                teacher_pooled,
+                 teacher_targets,
+             )
+ 
+             if self._do_switch_chat_template or self.ulysses_sequence_parallel_size > 1:
+                 raise ValueError("SATS distillation needs a shared tokenizer and ulysses_sequence_parallel_size=1")
+             sats_cfg = SatsConfig.from_mapping(data.meta_info)
++            if sats_cfg.value_relation and not data.meta_info.get("teacher_targets_local", False):
++                raise ValueError("sats_value_relation sends its targets through teacher_targets_local only")
+             self._sats_captures = getattr(self, "_sats_captures", {})
+             if id(self.reward_module) not in self._sats_captures:
+                 self._sats_captures[id(self.reward_module)] = build_capture(self.reward_module, sats_cfg, teacher=True)
+@@ -2828,6 +2830,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+             output_teacher_last_hidden_repr = []
+             output_teacher_attn_rows = []
+             output_teacher_sats = []
++            output_teacher_vrel = []
+             
+             for micro_batch in micro_batches:
+                 # micro_batch is a DataProto or DataProtoItem.
+@@ -2871,12 +2874,16 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                     )
+                 if use_sats_distillation:
+                     with torch.no_grad():
+-                        sats_regions_batch, teacher_sats_batch = teacher_sats(
++                        sats_regions_batch, teacher_sats_batch, teacher_vrel_batch = teacher_pooled(
+                             self._sats_capture, micro_batch, sats_cfg, packed=self.use_remove_padding
+                         )
+                     output_teacher_sats.extend(
+                         teacher_targets(teacher_sats_batch, sats_regions_batch, micro_batch["attention_mask"], sats_cfg)
+                     )
++                    if teacher_vrel_batch is not None:
++                        output_teacher_vrel.extend(
++                            teacher_targets(teacher_vrel_batch, sats_regions_batch, micro_batch["attention_mask"], sats_cfg)
++                        )
+                 output_logp.append(teacher_logp_batch)
+                 if teacher_on_student_logp_batch is not None:
+                     output_on_student_logp.append(teacher_on_student_logp_batch)
+@@ -2971,6 +2978,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                 teacher_attn_rows = torch.cat(output_teacher_attn_rows, dim=0)
+ 
+             teacher_sats_attn = output_teacher_sats if output_teacher_sats else None
++            teacher_sats_vrel = output_teacher_vrel if output_teacher_vrel else None
+ 
+             if use_dynamic_bsz:
+                 from verl.utils.seqlen_balancing import restore_dynamic_batch
+@@ -3020,6 +3028,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                     )
+                 if teacher_sats_attn is not None:
+                     teacher_sats_attn = restore_order(teacher_sats_attn, dynamic_batch_idx_list)
++                if teacher_sats_vrel is not None:
++                    teacher_sats_vrel = restore_order(teacher_sats_vrel, dynamic_batch_idx_list)
+ 
+             if top_k > 0:
+                 # Reward calculation is moved to ray_trainer for top_k > 0
+@@ -3043,7 +3053,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+             if data.meta_info.get("teacher_targets_local", False):
+                 from verl.utils import teacher_target_cache
+ 
+-                teacher_target_cache.put(data.batch["sample_index"].tolist(), rep=teacher_last_hidden_repr, sats=teacher_sats_attn)
++                teacher_target_cache.put(data.batch["sample_index"].tolist(), rep=teacher_last_hidden_repr, sats=teacher_sats_attn, vrel=teacher_sats_vrel)
+                 teacher_last_hidden_repr, teacher_sats_attn = None, None
+ 
+             tensors = {}

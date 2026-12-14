@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Mon, 19 Oct 2026 06:07:38 +0000
+Subject: [PATCH 27/33] latent-mopd: rep_pool=step mean-pools the last_k reprs
+ over the SATS reasoning steps before the rep loss
+
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 14 +++++++++++++
+ verl/verl/utils/rep_distillation.py  | 31 ++++++++++++++++++++++++++++
+ verl/verl/workers/actor/dp_actor.py  | 15 ++++++++++++++
+ verl/verl/workers/config/actor.py    |  2 ++
+ 4 files changed, 62 insertions(+)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 80e1e85..1646249 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1134,6 +1134,20 @@ class RayPPOTrainer:
+                             SatsConfig.from_mapping(self.config.actor_rollout_ref.actor),
+                         )
+ 
++                    if self.config.actor_rollout_ref.actor.get("rep_pool", "none") != "none":
++                        from sats_oprd.regions import assign_regions, build_vocab_tables
++
++                        if getattr(self, "_sats_vocab_tables", None) is None:
++                            self._sats_vocab_tables = build_vocab_tables(self.tokenizer)
++                        batch.batch["rep_region_ids"], _ = assign_regions(
++                            batch.batch["responses"],
++                            batch.batch["response_mask"],
++                            mode=self.config.actor_rollout_ref.actor.rep_pool,
++                            tables=self._sats_vocab_tables,
++                            positions="last_k",
++                            last_k=int(self.config.actor_rollout_ref.actor.rep_distillation_last_k),
++                        )
++
+                     use_rep_distillation = self.config.actor_rollout_ref.actor.get("use_rep_distillation", False)
+                     rep_decay = int(self.config.actor_rollout_ref.actor.get("rep_coef_decay_steps", 0) or 0)
+                     if use_rep_distillation and active_domain is not None and 0 < rep_decay <= teacher_updates[active_domain]:
+diff --git a/verl/verl/utils/rep_distillation.py b/verl/verl/utils/rep_distillation.py
+index 921cc26..a435605 100644
+--- a/verl/verl/utils/rep_distillation.py
++++ b/verl/verl/utils/rep_distillation.py
+@@ -426,6 +426,37 @@ def build_compact_rep_distillation_position_mask(
+     raise ValueError(f"build_compact_rep_distillation_position_mask does not support positions={positions!r}")
+ 
+ 
++REP_POOL_MODES = ("none", "step")
++
++
++def validate_rep_pool(pool: str) -> str:
++    if pool not in REP_POOL_MODES:
++        raise ValueError(f"rep_pool must be one of {REP_POOL_MODES}, got {pool!r}")
++    return pool
++
++
++def compact_region_ids(region_ids: torch.Tensor, response_mask: torch.Tensor, last_k: int) -> torch.Tensor:
++    """Region ids of ``(B, T)`` response positions in the compact ``last_k`` layout ``(B, k)``, -1 where there is no region."""
++    shifted = (region_ids + 1).to(torch.float32).unsqueeze(-1)
++    compact, _ = _compact_single_layer_response_repr(
++        shifted, response_mask, response_mask.to(torch.float32), "last_k", last_k, last_k
++    )
++    return compact.squeeze(-1).round().long() - 1
++
++
++def pool_repr_over_regions(repr: torch.Tensor, region_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """Mean of ``(B, k, D)`` or ``(B, L, k, D)`` repr over each region of ``(B, k)`` ids (-1 = none): the ``(B, [L,] R, D)`` pooled repr and the ``(B, R)`` mask of present regions."""
++    num_regions = max(int(region_ids.max().item()) + 1, 1)
++    member = F.one_hot(region_ids.clamp(min=0), num_regions).to(repr.dtype)
++    member = member * (region_ids >= 0).unsqueeze(-1).to(repr.dtype)
++    counts = member.sum(dim=1)
++    if repr.dim() == 4:
++        pooled = torch.einsum("blkd,bkr->blrd", repr, member) / counts.clamp(min=1)[:, None, :, None]
++    else:
++        pooled = torch.einsum("bkd,bkr->brd", repr, member) / counts.clamp(min=1)[:, :, None]
++    return pooled, (counts > 0).to(repr.dtype)
++
++
+ def normalized_mse_loss(
+     student_repr: torch.Tensor,
+     teacher_repr: torch.Tensor,
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index c4491b7..a7b20c6 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -58,11 +58,14 @@ from verl.utils.rep_distillation import (
+     forward_response_hidden_repr,
+     hidden_states_tuple_to_response_repr,
+     compute_rep_alignment_metrics,
++    compact_region_ids,
+     multi_layer_normalized_cosine_similarity,
+     multi_layer_normalized_mse_loss,
++    pool_repr_over_regions,
+     rep_layers_is_multi,
+     validate_rep_distillation_layers,
+     validate_rep_distillation_positions,
++    validate_rep_pool,
+     validate_rep_projector_mode,
+ )
+ from verl.utils.seqlen_balancing import prepare_dynamic_batch, restore_dynamic_batch
+@@ -1149,6 +1152,9 @@ class DataParallelPPOActor(BasePPOActor):
+         )
+         rep_distillation_last_k = int(self.config.get("rep_distillation_last_k", 32))
+         rep_distillation_first_k = int(self.config.get("rep_distillation_first_k", 50))
++        rep_pool = validate_rep_pool(self.config.get("rep_pool", "none"))
++        if rep_pool != "none" and rep_distillation_positions != "last_k":
++            raise ValueError("rep_pool needs rep_distillation_positions=last_k")
+         # Single-layer modes ("last", "emb", "first_1") keep the 3D repr; only true
+         # multi-layer modes stack to (B, L, K, D) where size(1) is the layer count.
+         multi_layer_rep = rep_layers_is_multi(rep_distillation_layers)
+@@ -1208,6 +1214,8 @@ class DataParallelPPOActor(BasePPOActor):
+             select_keys.extend(["old_log_probs", "advantages"])
+         if use_rep_distillation:
+             select_keys.append("teacher_last_hidden_repr")
++            if rep_pool != "none":
++                select_keys.append("rep_region_ids")
+         if use_att_distillation:
+             select_keys.append("teacher_attn_rows")
+         if use_sats_distillation:
+@@ -1540,6 +1548,13 @@ class DataParallelPPOActor(BasePPOActor):
+                                     raise ValueError(
+                                         "Expected compact single-layer repr (B, k, D) for first_k/last_k"
+                                     )
++                                if rep_pool != "none":
++                                    region_ids = compact_region_ids(
++                                        model_inputs["rep_region_ids"], response_mask, rep_distillation_last_k
++                                    )
++                                    student_repr, position_mask = pool_repr_over_regions(student_repr, region_ids)
++                                    teacher_repr, _ = pool_repr_over_regions(teacher_repr, region_ids)
++                                    micro_batch_metrics["rep/pooled_regions"] = float(position_mask.sum().item())
+                             else:
+                                 position_mask = response_mask
+                                 if multi_layer_rep:
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 6e7e159..2e02b90 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -87,6 +87,7 @@ class ActorConfig(BaseConfig):
+         rep_distillation_positions (str): ``last``, ``all``, ``last_k``, or ``first_k`` response tokens for rep loss.
+         rep_distillation_last_k (int): Number of trailing response tokens when ``rep_distillation_positions=last_k``.
+         rep_distillation_first_k (int): Number of leading response tokens when ``rep_distillation_positions=first_k``.
++        rep_pool (str): ``none``, or ``step`` to mean-pool the ``last_k`` reprs over the SATS reasoning-step regions before the loss.
+         rep_distillation_layers (str): ``last``, ``all``, ``even``, or ``odd`` transformer layers for rep loss.
+         rep_projector_mode (str): Cross-arch rep bridge: ``full`` (Linear d_S->d_T) or ``low_rank`` (P_S/P_T).
+         rep_low_rank (int): Subspace rank r when ``rep_projector_mode=low_rank``.
+@@ -158,6 +159,7 @@ class ActorConfig(BaseConfig):
+     rep_distillation_last_k: int = 32
+     rep_distillation_first_k: int = 50
+     rep_distillation_layers: str = "last"
++    rep_pool: str = "none"
+     rep_projector_mode: str = "full"
+     rep_low_rank: int = 256
+     rep_low_rank_init_checkpoint: Optional[str] = None

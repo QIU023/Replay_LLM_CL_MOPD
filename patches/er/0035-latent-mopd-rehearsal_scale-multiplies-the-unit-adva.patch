@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Tue, 10 Nov 2026 07:54:27 +0000
+Subject: [PATCH] latent-mopd: rehearsal_scale multiplies the unit advantages
+ of rehearsal steps
+
+With reward_model.model.rehearsal_scale set, the token-mean cross-entropy of a rehearsal step and its gradient are scaled by it; the scale is logged. Unset, it is 1 and earlier runs are unchanged.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 64f2753..3e23008 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1602,7 +1602,9 @@ class RayPPOTrainer:
+                         )  # GRPO adv normalization factor
+ 
+                         if rehearsal:
+-                            batch.batch["advantages"] = batch.batch["response_mask"].unsqueeze(-1).float()
++                            rehearsal_scale = float(self.config.reward_model.model.get("rehearsal_scale", 1.0))
++                            batch.batch["advantages"] = batch.batch["response_mask"].unsqueeze(-1).float() * rehearsal_scale
++                            metrics["latent_mopd/rehearsal_scale"] = rehearsal_scale
+                             batch.batch["returns"] = batch.batch["advantages"].clone()
+                         else:
+                             batch = compute_advantage(

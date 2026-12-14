@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Mon, 19 Oct 2026 04:53:21 +0000
+Subject: [PATCH 26/33] latent-mopd: temperature 1 leaves the actor logits and
+ their autograd graph untouched
+
+---
+ verl/verl/utils/torch_functional.py | 5 +++++
+ verl/verl/workers/actor/dp_actor.py | 4 ++--
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/verl/verl/utils/torch_functional.py b/verl/verl/utils/torch_functional.py
+index b66e073..9e5ff10 100644
+--- a/verl/verl/utils/torch_functional.py
++++ b/verl/verl/utils/torch_functional.py
+@@ -160,6 +160,11 @@ def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 20
+     return entropy
+ 
+ 
++def apply_temperature_(logits: torch.Tensor, temperature: float) -> torch.Tensor:
++    """Divide logits by temperature in place, leaving them and the autograd graph untouched at temperature 1."""
++    return logits if temperature == 1 else logits.div_(temperature)
++
++
+ GATHER_LOG_SOFTMAX_CHUNK = 4096
+ 
+ 
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index cbec4e3..c4491b7 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -548,7 +548,7 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+                 else:
+                     logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
+-                    logits_rmpad.div_(temperature)
++                    verl_F.apply_temperature_(logits_rmpad, temperature)
+ 
+                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
+                     inplace_backward = True
+@@ -718,7 +718,7 @@ class DataParallelPPOActor(BasePPOActor):
+                 else:
+                     logits = output.logits
+ 
+-                    logits.div_(temperature)
++                    verl_F.apply_temperature_(logits, temperature)
+                     logits = logits[:, -response_length - 1 : -1, :]  # (bsz, response_length, vocab_size)
+                     
+                     # Optimization: when top_k > 0, compute log_softmax once and gather both

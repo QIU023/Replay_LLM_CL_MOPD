@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 16 Oct 2026 05:53:25 +0000
+Subject: [PATCH 19/33] latent-mopd: aux_grad_ratio below 1 scales the policy
+ gradient and holds the auxiliary gradient at the policy norm
+
+---
+ verl/verl/utils/aux_grad_balance.py | 16 ++++++++++------
+ verl/verl/workers/actor/dp_actor.py |  4 ++--
+ verl/verl/workers/config/actor.py   |  2 +-
+ 3 files changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/verl/verl/utils/aux_grad_balance.py b/verl/verl/utils/aux_grad_balance.py
+index 7546a34..74d2f1a 100644
+--- a/verl/verl/utils/aux_grad_balance.py
++++ b/verl/verl/utils/aux_grad_balance.py
+@@ -20,24 +20,28 @@ def grad_stats(main, aux, group=None) -> torch.Tensor:
+     return acc
+ 
+ 
+-def balance_coef(stats: torch.Tensor, ratio: float) -> tuple[float, dict]:
+-    """Coefficient c with ``||c * aux|| = ||main|| / ratio``, and the norms, c and the cosine as metrics."""
++def balance_coef(stats: torch.Tensor, ratio: float) -> tuple[float, float, dict]:
++    """Main scale s and auxiliary coefficient c with ``||s * main|| / ||c * aux|| = ratio`` and the larger side at ``||main||``, plus the norms, s, c and the cosine as metrics."""
+     if ratio <= 0:
+         raise ValueError(f"aux gradient ratio must be positive, got {ratio}")
+     main_norm, aux_norm = stats[0].sqrt().item(), stats[1].sqrt().item()
+-    coef = main_norm / (ratio * aux_norm) if aux_norm > 0 else 0.0
++    main_scale = min(ratio, 1.0)
++    coef = main_norm / (max(ratio, 1.0) * aux_norm) if aux_norm > 0 else 0.0
+     cos = stats[2].item() / (main_norm * aux_norm) if main_norm > 0 and aux_norm > 0 else 0.0
+-    return coef, {
++    return main_scale, coef, {
+         "actor/grad_norm_main": main_norm,
+         "actor/grad_norm_aux": aux_norm,
++        "actor/main_grad_scale": main_scale,
+         "actor/aux_grad_coef": coef,
+         "actor/aux_grad_cos": cos,
+     }
+ 
+ 
+-def combine_into_grads(params, main_grads, coef: float) -> None:
+-    """Set each parameter's gradient to its saved main gradient plus ``coef`` times its current (auxiliary) gradient, in place where both exist."""
++def combine_into_grads(params, main_grads, coef: float, main_scale: float = 1.0) -> None:
++    """Set each parameter's gradient to ``main_scale`` times its saved main gradient plus ``coef`` times its current (auxiliary) gradient, in place where both exist."""
+     for p, main in zip(params, main_grads):
++        if main is not None and main_scale != 1.0:
++            main.mul_(main_scale)
+         if p.grad is None:
+             if main is not None:
+                 p.grad = main
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 9baafae..c98b9b6 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1784,8 +1784,8 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+                 if balance_aux:
+                     stats = grad_stats(main_grads, [p.grad for p in params], group=self.actor_module.process_group)
+-                    coef, balance_metrics = balance_coef(stats, aux_grad_ratio)
+-                    combine_into_grads(params, main_grads, coef)
++                    main_scale, coef, balance_metrics = balance_coef(stats, aux_grad_ratio)
++                    combine_into_grads(params, main_grads, coef, main_scale)
+                     append_to_dict(metrics, balance_metrics)
+                     main_grads = None
+ 
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 29a0a79..acd3172 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -113,7 +113,7 @@ class ActorConfig(BaseConfig):
+         sats_follows_token_ramp (bool): Scale the SATS term by the token channel's crossfade weight; ignored when ``sats_coef_decay_steps`` is set.
+         teacher_targets_local (bool): Keep the teacher's representation and SATS targets in the colocated worker instead of returning them through the driver.
+         sats_balance_ratio (float): When positive, each micro-batch's SATS coefficient is |policy loss| / (ratio * SATS loss), replacing ``sats_coef`` and ``sats_coef_by_domain``.
+-        aux_grad_ratio (float): When positive, the rep and SATS terms are accumulated in a second pass and scaled so their gradient norm is 1/ratio of the policy gradient's, before clipping.
++        aux_grad_ratio (float): When positive, the rep and SATS terms are accumulated in a second pass and scaled so their gradient norm is 1/ratio of the policy gradient's, before clipping; below 1 the policy gradient is scaled by ratio and the auxiliary gradient takes the policy gradient's norm.
+         aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
+     """
+ 

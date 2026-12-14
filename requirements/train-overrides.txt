@@ -1,0 +1,4 @@
+# Versions of the paper's environment that the metadata of other packages excludes (opencv-python-headless asks for numpy>=2,
+# tensorboard for protobuf>=6.31.1). prep/setup_train_env.sh installs them anyway, as they were in that environment.
+numpy==1.26.4
+protobuf==5.29.6

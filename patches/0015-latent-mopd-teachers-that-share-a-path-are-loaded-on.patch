@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Wed, 14 Oct 2026 09:52:16 +0000
+Subject: [PATCH 15/33] latent-mopd: teachers that share a path are loaded once
+
+The reward worker builds one module per distinct path in reward_model.model.paths and maps every listed domain to it, so routing several replayed domains to the same previous-stage model keeps one copy in memory.
+---
+ verl/verl/workers/fsdp_workers.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/verl/verl/workers/fsdp_workers.py b/verl/verl/workers/fsdp_workers.py
+index ec99290..4825457 100644
+--- a/verl/verl/workers/fsdp_workers.py
++++ b/verl/verl/workers/fsdp_workers.py
+@@ -1925,7 +1925,11 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+         import_external_libs(self.config.model.get("external_lib", None))
+         teacher_paths = self.config.model.get("paths", None)
+         if teacher_paths:
+-            self.reward_modules = [self._build_model(config=self.config, model_path=path) for path in teacher_paths]
++            built = {}
++            for path in teacher_paths:
++                if path not in built:
++                    built[path] = self._build_model(config=self.config, model_path=path)
++            self.reward_modules = [built[path] for path in teacher_paths]
+             self.reward_module = self.reward_modules[0]
+         else:
+             self.reward_module = self._build_model(config=self.config)

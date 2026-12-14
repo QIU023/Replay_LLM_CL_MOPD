@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sats-oprd"
+version = "0.1.0"
+description = "Alignment terms (SATS, value relation) imported by the patched LastOPD tree"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = ["torch"]
+
+[tool.setuptools.packages.find]
+include = ["sats_oprd*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

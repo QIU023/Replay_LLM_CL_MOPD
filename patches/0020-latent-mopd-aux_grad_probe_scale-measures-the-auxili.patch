@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sat, 17 Oct 2026 02:05:15 +0000
+Subject: [PATCH 20/33] latent-mopd: aux_grad_probe_scale measures the
+ auxiliary gradient without applying it and scales the policy gradient
+
+---
+ verl/verl/workers/actor/dp_actor.py | 4 ++++
+ verl/verl/workers/config/actor.py   | 2 ++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index c98b9b6..f916815 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1164,6 +1164,7 @@ class DataParallelPPOActor(BasePPOActor):
+                 self._sats_capture = build_capture(self.actor_module, sats_cfg)
+ 
+         aux_grad_ratio = float(self.config.get("aux_grad_ratio", 0) or 0)
++        aux_grad_probe_scale = float(self.config.get("aux_grad_probe_scale", 0) or 0)
+         balance_aux = aux_grad_ratio > 0 and (use_rep_distillation or use_sats_distillation)
+         if balance_aux:
+             if not isinstance(self.actor_module, FSDP):
+@@ -1785,6 +1786,9 @@ class DataParallelPPOActor(BasePPOActor):
+                 if balance_aux:
+                     stats = grad_stats(main_grads, [p.grad for p in params], group=self.actor_module.process_group)
+                     main_scale, coef, balance_metrics = balance_coef(stats, aux_grad_ratio)
++                    if aux_grad_probe_scale > 0:
++                        main_scale, coef = aux_grad_probe_scale, 0.0
++                        balance_metrics.update({"actor/main_grad_scale": main_scale, "actor/aux_grad_coef": coef})
+                     combine_into_grads(params, main_grads, coef, main_scale)
+                     append_to_dict(metrics, balance_metrics)
+                     main_grads = None
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index acd3172..f50a029 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -114,6 +114,7 @@ class ActorConfig(BaseConfig):
+         teacher_targets_local (bool): Keep the teacher's representation and SATS targets in the colocated worker instead of returning them through the driver.
+         sats_balance_ratio (float): When positive, each micro-batch's SATS coefficient is |policy loss| / (ratio * SATS loss), replacing ``sats_coef`` and ``sats_coef_by_domain``.
+         aux_grad_ratio (float): When positive, the rep and SATS terms are accumulated in a second pass and scaled so their gradient norm is 1/ratio of the policy gradient's, before clipping; below 1 the policy gradient is scaled by ratio and the auxiliary gradient takes the policy gradient's norm.
++        aux_grad_probe_scale (float): When positive with aux_grad_ratio, the auxiliary gradient is measured but not applied and the policy gradient of those steps is scaled by this value.
+         aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
+     """
+ 
+@@ -198,6 +199,7 @@ class ActorConfig(BaseConfig):
+     teacher_targets_local: bool = False
+     sats_balance_ratio: float = 0.0
+     aux_grad_ratio: float = 0.0
++    aux_grad_probe_scale: float = 0.0
+     aux_domains: Optional[list[str]] = None
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)

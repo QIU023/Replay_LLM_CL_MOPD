@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 22 Oct 2026 10:53:30 +0000
+Subject: [PATCH 32/33] latent-mopd: in the three-term joint mode the rep
+ targets reach the device only for the rep phase
+
+DataProto.to() moves micro-batches in place, so the main, SATS and value-relation phases kept every micro-batch's
+rep targets resident; a11r1-l28 ran out of memory in the SATS loss of its second replay step.
+---
+ verl/verl/workers/actor/dp_actor.py | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 59ce5fa..3a83efc 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1293,7 +1293,12 @@ class DataParallelPPOActor(BasePPOActor):
+                 phases = ("main", "sats", second_term) + ((third_term,) if third_term else ()) if split_aux else ("main", "aux") if balance_aux else (None,)
+                 main_sq = None
+                 sats_unit = attn_unit = None
+-                for phase, micro_batch in [(ph, mb) for ph in phases for mb in micro_batches]:
++                # the rep targets reach the device only for the rep phase; .to() moves micro-batches in place, so earlier phases would keep every one resident
++                rep_targets = [mb.batch.pop("teacher_last_hidden_repr") for mb in micro_batches] if third_term else None
++                for phase, mb_idx, micro_batch in [(ph, i, mb) for ph in phases for i, mb in enumerate(micro_batches)]:
++                    if phase == third_term:
++                        micro_batch.batch["teacher_last_hidden_repr"] = rep_targets[mb_idx].to(get_device_id())
++                        rep_targets[mb_idx] = None
+                     if phase != "main" and phase is not None and main_grads is None:
+                         main_grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
+                         self.actor_optimizer.zero_grad(set_to_none=False)

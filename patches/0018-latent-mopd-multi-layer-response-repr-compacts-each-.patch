@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 15 Oct 2026 19:08:58 +0000
+Subject: [PATCH 18/33] latent-mopd: multi-layer response repr compacts each
+ layer to its positions before the float cast
+
+Stacking every layer's full padded response in float32 and compacting afterwards kept
+a (B, L, T, D) float32 tensor and its gradient alive; with 28 layers, 16384 response
+positions and six short responses per micro-batch the gradient alone needed 15.75 GiB.
+Compacting per layer first gives the same values and gradients.
+---
+ verl/verl/utils/rep_distillation.py | 12 +++++-------
+ 1 file changed, 5 insertions(+), 7 deletions(-)
+
+diff --git a/verl/verl/utils/rep_distillation.py b/verl/verl/utils/rep_distillation.py
+index d0bdd41..921cc26 100644
+--- a/verl/verl/utils/rep_distillation.py
++++ b/verl/verl/utils/rep_distillation.py
+@@ -737,13 +737,11 @@ def hidden_states_tuple_to_response_repr(
+                 batch=batch_size,
+                 seqlen=seqlen,
+             )
+-        layer_reprs.append(
+-            _extract_single_layer_response_repr(layer_hidden.float(), response_mask, positions)
+-        )
+-    repr = stack_layer_response_reprs(layer_reprs)
+-    if compact and positions in ("first_k", "last_k"):
+-        repr, _ = compact_response_repr_by_positions(repr, response_mask, positions, last_k, first_k)
+-    return repr
++        layer_repr = _extract_single_layer_response_repr(layer_hidden, response_mask, positions)
++        if compact and positions in ("first_k", "last_k"):
++            layer_repr, _ = compact_response_repr_by_positions(layer_repr, response_mask, positions, last_k, first_k)
++        layer_reprs.append(layer_repr.float())
++    return stack_layer_response_reprs(layer_reprs)
+ 
+ 
+ def _squeeze_hidden_rmpad(last_hidden: torch.Tensor) -> torch.Tensor:

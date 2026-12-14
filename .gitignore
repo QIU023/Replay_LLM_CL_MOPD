@@ -1,0 +1,28 @@
+# patched LastOPD trees built by setup.sh
+/LastOPD/
+/LastOPD-*/
+# environments
+/.venv/
+/.venv_if/
+# models, checkpoints, logs and generated data
+/models/
+/ckpt/
+/logs/
+# score files written by run/eval.sh
+/results/
+/data/*
+!/data/latent_mopd/
+/data/latent_mopd/*
+!/data/latent_mopd/control/
+!/data/latent_mopd/waad/
+!/data/latent_mopd/rehearsal_scales.json
+!/data/latent_mopd/SHA256SUMS
+!/data/latent_mopd/eval/
+/data/latent_mopd/eval/*
+!/data/latent_mopd/eval/gym_eval.jsonl
+# evaluation outputs keep model responses (including responses to harmful prompts); never commit them
+/outputs/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+wandb/

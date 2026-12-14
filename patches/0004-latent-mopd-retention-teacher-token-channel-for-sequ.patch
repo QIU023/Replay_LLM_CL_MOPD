@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 8 Oct 2026 10:14:10 +0000
+Subject: [PATCH 04/33] latent-mopd: retention teacher token channel for
+ sequential distillation
+
+reward_model.model.retain_domain names an extra entry of reward_model.model.paths (the previous stage's model). Each step that teacher scores the same student rollouts with the same top-k estimator; its rewards are scaled by their own domain standard deviation and added to the main advantages with reward_model.model.retain_coef.
+---
+ verl/verl/trainer/ppo/core_algos.py  | 31 ++++++++++++++++++----------
+ verl/verl/trainer/ppo/ray_trainer.py | 20 ++++++++++++++++++
+ 2 files changed, 40 insertions(+), 11 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/core_algos.py b/verl/verl/trainer/ppo/core_algos.py
+index 3ab7ea5..9af3402 100644
+--- a/verl/verl/trainer/ppo/core_algos.py
++++ b/verl/verl/trainer/ppo/core_algos.py
+@@ -880,26 +880,35 @@ def compute_token_reward_direct_advantage(
+     return advantages, returns
+ 
+ 
++def _scale_by_domain_std(rewards: torch.Tensor, response_mask: torch.Tensor, domain: Optional[np.ndarray]) -> torch.Tensor:
++    mask = response_mask.unsqueeze(-1) if rewards.dim() == 3 else response_mask
++    scaled = rewards * mask
++    if domain is not None:
++        domain = np.asarray(domain)
++        valid = mask.expand_as(scaled) > 0
++        for name in np.unique(domain):
++            rows = torch.as_tensor(domain == name, device=scaled.device)
++            values = scaled[rows][valid[rows]]
++            if values.numel() >= 2:
++                scaled[rows] = scaled[rows] / values.std().clamp_min(1e-6)
++    return scaled
++
++
+ @register_adv_est("token_reward_domain_std")
+ def compute_token_reward_domain_std_advantage(
+     token_level_rewards: torch.Tensor,
+     response_mask: torch.Tensor,
+     domain: Optional[np.ndarray] = None,
++    retain_rewards: Optional[torch.Tensor] = None,
++    retain_coef: float = 0.0,
+     config: Optional[AlgoConfig] = None,
+     **kwargs,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    """Token-level rewards divided by the sample standard deviation of all valid entries of the same domain."""
++    """Token-level rewards divided by the sample standard deviation of all valid entries of the same domain, plus retain_coef times the same for the retention teacher's rewards."""
+     with torch.no_grad():
+-        mask = response_mask.unsqueeze(-1) if token_level_rewards.dim() == 3 else response_mask
+-        advantages = token_level_rewards * mask
+-        if domain is not None:
+-            domain = np.asarray(domain)
+-            valid = mask.expand_as(advantages) > 0
+-            for name in np.unique(domain):
+-                rows = torch.as_tensor(domain == name, device=advantages.device)
+-                values = advantages[rows][valid[rows]]
+-                if values.numel() >= 2:
+-                    advantages[rows] = advantages[rows] / values.std().clamp_min(1e-6)
++        advantages = _scale_by_domain_std(token_level_rewards, response_mask, domain)
++        if retain_rewards is not None:
++            advantages = advantages + retain_coef * _scale_by_domain_std(retain_rewards, response_mask, domain)
+         returns = advantages.clone()
+ 
+     return advantages, returns
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 6a2da0a..6d0eab1 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -251,6 +251,9 @@ def compute_advantage(
+         }
+         if adv_estimator == "token_reward_domain_std":
+             adv_kwargs["domain"] = data.non_tensor_batch["domain"]
++            if "retain_scores" in data.batch.keys():
++                adv_kwargs["retain_rewards"] = data.batch["retain_scores"]
++                adv_kwargs["retain_coef"] = float(data.meta_info["retain_coef"])
+         if "uid" in data.non_tensor_batch:  # optional
+             adv_kwargs["index"] = data.non_tensor_batch["uid"]
+         if "true_reward_score" in data.batch: # optional
+@@ -1000,6 +1003,8 @@ class RayPPOTrainer:
+         self._load_checkpoint()
+ 
+         teacher_domains = list(self.config.reward_model.model.get("domains", None) or [])
++        retain_domain = self.config.reward_model.model.get("retain_domain", None)
++        retain_idx = teacher_domains.index(retain_domain) if retain_domain else None
+         teacher_updates = Counter()
+         for step in range(self.global_steps if teacher_domains else 0):
+             teacher_updates[self.train_dataset.dataframe[step * self.config.data.train_batch_size]["domain"]] += 1
+@@ -1213,6 +1218,21 @@ class RayPPOTrainer:
+                                     for key, value in held.items():
+                                         batch.batch[key] = value
+                                     batch = batch.union(distillation_output)
++                                if retain_idx is not None:
++                                    with marked_timer("retain_reward", timing_raw, color="orange"):
++                                        produced = set(teacher_data.batch.keys()) | set(distillation_output.batch.keys())
++                                        retain_batch = DataProto(
++                                            batch=batch.batch.exclude(*[k for k in produced if k in batch.batch.keys()]),
++                                            non_tensor_batch=batch.non_tensor_batch,
++                                            meta_info=dict(batch.meta_info, teacher_idx=retain_idx, use_rep_distillation=False),
++                                        )
++                                        retain_batch = retain_batch.union(self.rm_wg.compute_rm_score(retain_batch))
++                                        retain_scores = self.actor_rollout_wg.compute_distillation_reward(retain_batch).batch["rm_scores"]
++                                        batch.batch["retain_scores"] = retain_scores
++                                        batch.meta_info["retain_coef"] = float(self.config.reward_model.model.get("retain_coef", 1.0))
++                                        valid = batch.batch["response_mask"].unsqueeze(-1).expand_as(retain_scores) > 0
++                                        metrics["latent_mopd/retain_reward_mean"] = retain_scores[valid].mean().item()
++                                        metrics["latent_mopd/retain_reward_std"] = retain_scores[valid].std().item()
+                         
+                         # Plot overlapping tokens for Reverse KL
+                         if (self.global_steps == 1 or self.global_steps % 10 == 0) and "student_valid_counts" in batch.batch.keys():

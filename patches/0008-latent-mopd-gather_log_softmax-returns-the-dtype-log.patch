@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 9 Oct 2026 02:31:18 +0000
+Subject: [PATCH 08/33] latent-mopd: gather_log_softmax returns the dtype
+ log_softmax returns under autocast
+
+The actor's forward runs under bf16 autocast, so its logits are bf16 and log_softmax returns float32. gather_log_softmax allocated its output with the logits' dtype, which rounded every gathered log-prob to bf16; the first patched step differed from the unpatched code (pg_loss -0.335039 against -0.335165, which two unpatched runs reproduce bit for bit). The output now takes the dtype log_softmax returns in the caller's context, and backward recomputes in that dtype and casts the gradient back to the logits' dtype. Forward values and gradients are bitwise identical to the unpatched path for bf16 and float32 logits with and without autocast on an A100, including bf16 logits of the stage-1 model.
+---
+ verl/verl/utils/torch_functional.py | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/verl/verl/utils/torch_functional.py b/verl/verl/utils/torch_functional.py
+index c4628a6..b66e073 100644
+--- a/verl/verl/utils/torch_functional.py
++++ b/verl/verl/utils/torch_functional.py
+@@ -166,7 +166,8 @@ GATHER_LOG_SOFTMAX_CHUNK = 4096
+ class _GatherLogSoftmax(torch.autograd.Function):
+     @staticmethod
+     def forward(ctx, logits, index, chunk_size):
+-        out = logits.new_empty(index.shape)
++        ctx.dtype = torch.log_softmax(logits[:1], dim=-1).dtype
++        out = torch.empty(index.shape, dtype=ctx.dtype, device=logits.device)
+         for start in range(0, logits.shape[0], chunk_size):
+             rows = slice(start, start + chunk_size)
+             out[rows] = torch.log_softmax(logits[rows], dim=-1).gather(-1, index[rows])
+@@ -179,9 +180,9 @@ class _GatherLogSoftmax(torch.autograd.Function):
+         logits, index = ctx.saved_tensors
+         for start in range(0, logits.shape[0], ctx.chunk_size):
+             rows = slice(start, start + ctx.chunk_size)
+-            log_probs = torch.log_softmax(logits[rows], dim=-1)
+-            grad_log_probs = torch.zeros_like(log_probs).scatter_add_(-1, index[rows], grad_out[rows])
+-            logits[rows] = torch._log_softmax_backward_data(grad_log_probs, log_probs, -1, logits.dtype)
++            log_probs = torch.log_softmax(logits[rows].to(ctx.dtype), dim=-1)
++            grad_log_probs = torch.zeros_like(log_probs).scatter_add_(-1, index[rows], grad_out[rows].to(ctx.dtype))
++            logits[rows] = torch._log_softmax_backward_data(grad_log_probs, log_probs, -1, ctx.dtype)
+         return logits, None, None
+ 
+ 

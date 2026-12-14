@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sun, 11 Oct 2026 02:25:57 +0000
+Subject: [PATCH 14/33] latent-mopd: rollout config carries the vLLM sampling
+ seed
+
+The vLLM engine already reads config.get("seed", 0), but RolloutConfig had no seed field, so a seed override was rejected at worker start. The default 0 keeps every earlier run unchanged.
+---
+ verl/verl/workers/config/rollout.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/verl/verl/workers/config/rollout.py b/verl/verl/workers/config/rollout.py
+index 8cda0a9..7ea1eb5 100644
+--- a/verl/verl/workers/config/rollout.py
++++ b/verl/verl/workers/config/rollout.py
+@@ -106,6 +106,7 @@ class RolloutConfig(BaseConfig):
+     repetition_penalty: float = 1.0
+     do_sample: bool = True
+     n: int = 1
++    seed: int = 0
+ 
+     # Early termination threshold for multi-turn rollout in sglang.
+     # Abort remaining requests when (1 - over_sample_rate) * total_requests are completed.

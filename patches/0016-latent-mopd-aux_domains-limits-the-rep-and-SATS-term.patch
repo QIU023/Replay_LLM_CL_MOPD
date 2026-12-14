@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Wed, 14 Oct 2026 09:52:16 +0000
+Subject: [PATCH 16/33] latent-mopd: aux_domains limits the rep and SATS terms
+ to the listed domains' batches
+
+With actor.aux_domains set, a domain-pure batch outside the list trains on the token channel only: the trainer turns the representation and SATS flags off for that step, so the teacher returns no hidden-state or SATS targets either.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 4 ++++
+ verl/verl/workers/config/actor.py    | 2 ++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index d4e4b6c..88ee9d5 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1142,6 +1142,10 @@ class RayPPOTrainer:
+                     sats_active = self.config.actor_rollout_ref.actor.get("use_sats_distillation", False) and not (
+                         active_domain is not None and 0 < sats_decay <= teacher_updates[active_domain]
+                     )
++                    aux_domains = self.config.actor_rollout_ref.actor.get("aux_domains", None)
++                    if aux_domains is not None and active_domain not in aux_domains:
++                        use_rep_distillation = False
++                        sats_active = False
+                     use_att_distillation = self.config.actor_rollout_ref.actor.get("use_att_distillation", False)
+                     rep_distillation_only = self.config.actor_rollout_ref.actor.get("rep_distillation_only", False)
+                     reward_extra_infos_dict: dict[str, list] = {}
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 8d37949..7a5435c 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -113,6 +113,7 @@ class ActorConfig(BaseConfig):
+         sats_follows_token_ramp (bool): Scale the SATS term by the token channel's crossfade weight; ignored when ``sats_coef_decay_steps`` is set.
+         teacher_targets_local (bool): Keep the teacher's representation and SATS targets in the colocated worker instead of returning them through the driver.
+         sats_balance_ratio (float): When positive, each micro-batch's SATS coefficient is |policy loss| / (ratio * SATS loss), replacing ``sats_coef`` and ``sats_coef_by_domain``.
++        aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -195,6 +196,7 @@ class ActorConfig(BaseConfig):
+     sats_follows_token_ramp: bool = False
+     teacher_targets_local: bool = False
+     sats_balance_ratio: float = 0.0
++    aux_domains: Optional[list[str]] = None
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1

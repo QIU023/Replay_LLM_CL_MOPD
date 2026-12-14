@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Wed, 14 Oct 2026 09:52:16 +0000
+Subject: [PATCH 17/33] latent-mopd: aux_grad_ratio balances the rep and SATS
+ gradients against the policy gradient
+
+With actor.aux_grad_ratio r > 0, a step that carries a rep or SATS term runs its micro-batches twice: first the policy loss alone, whose accumulated gradient is saved, then the rep and SATS terms alone (coefficient 1, no crossfade or decay allowed). Before clipping, the auxiliary gradient is scaled by c = ||g_policy|| / (r ||g_aux||), using norms summed over the FSDP shards, and added to the saved policy gradient. Logged per step: grad_norm_main, grad_norm_aux, aux_grad_coef and their cosine. Steps without an auxiliary term are unchanged.
+
+The auxiliary pass also backpropagates 0 times the policy loss: a SATS term enters a layer only through its captured queries, and without a gradient on the layer's output FSDP never unshards that layer before checkpoint recomputation.
+---
+ verl/verl/utils/aux_grad_balance.py | 47 +++++++++++++++++++++++++++
+ verl/verl/workers/actor/dp_actor.py | 50 ++++++++++++++++++++++++++---
+ verl/verl/workers/config/actor.py   |  2 ++
+ 3 files changed, 95 insertions(+), 4 deletions(-)
+ create mode 100644 verl/verl/utils/aux_grad_balance.py
+
+diff --git a/verl/verl/utils/aux_grad_balance.py b/verl/verl/utils/aux_grad_balance.py
+new file mode 100644
+index 0000000..7546a34
+--- /dev/null
++++ b/verl/verl/utils/aux_grad_balance.py
+@@ -0,0 +1,47 @@
++"""Scale an auxiliary gradient to a fixed fraction of the main gradient's norm before the two are summed."""
++
++import torch
++import torch.distributed as dist
++
++
++def grad_stats(main, aux, group=None) -> torch.Tensor:
++    """Squared norms of the main and auxiliary gradients and their dot product, summed over local shards and all ranks of ``group``."""
++    device = next((t.device for t in list(main) + list(aux) if t is not None), torch.device("cpu"))
++    acc = torch.zeros(3, dtype=torch.float64, device=device)
++    for m, a in zip(main, aux):
++        if m is not None:
++            acc[0] += torch.linalg.vector_norm(m.detach(), dtype=torch.float32).double() ** 2
++        if a is not None:
++            acc[1] += torch.linalg.vector_norm(a.detach(), dtype=torch.float32).double() ** 2
++        if m is not None and a is not None:
++            acc[2] += torch.dot(m.detach().flatten().float(), a.detach().flatten().float()).double()
++    if dist.is_available() and dist.is_initialized():
++        dist.all_reduce(acc, group=group)
++    return acc
++
++
++def balance_coef(stats: torch.Tensor, ratio: float) -> tuple[float, dict]:
++    """Coefficient c with ``||c * aux|| = ||main|| / ratio``, and the norms, c and the cosine as metrics."""
++    if ratio <= 0:
++        raise ValueError(f"aux gradient ratio must be positive, got {ratio}")
++    main_norm, aux_norm = stats[0].sqrt().item(), stats[1].sqrt().item()
++    coef = main_norm / (ratio * aux_norm) if aux_norm > 0 else 0.0
++    cos = stats[2].item() / (main_norm * aux_norm) if main_norm > 0 and aux_norm > 0 else 0.0
++    return coef, {
++        "actor/grad_norm_main": main_norm,
++        "actor/grad_norm_aux": aux_norm,
++        "actor/aux_grad_coef": coef,
++        "actor/aux_grad_cos": cos,
++    }
++
++
++def combine_into_grads(params, main_grads, coef: float) -> None:
++    """Set each parameter's gradient to its saved main gradient plus ``coef`` times its current (auxiliary) gradient, in place where both exist."""
++    for p, main in zip(params, main_grads):
++        if p.grad is None:
++            if main is not None:
++                p.grad = main
++        elif main is None:
++            p.grad.mul_(coef)
++        else:
++            p.grad.mul_(coef).add_(main)
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index b4390e1..9baafae 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -31,6 +31,7 @@ from verl import DataProto
+ from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+ from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, unpad_input
+ from verl.utils.device import get_device_id, get_device_name
++from verl.utils.aux_grad_balance import balance_coef, combine_into_grads, grad_stats
+ from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
+ from verl.utils.profiler import GPUMemoryLogger
+ from verl.utils.py_functional import append_to_dict
+@@ -1162,6 +1163,19 @@ class DataParallelPPOActor(BasePPOActor):
+                     raise ValueError("SATS distillation needs ulysses_sequence_parallel_size=1")
+                 self._sats_capture = build_capture(self.actor_module, sats_cfg)
+ 
++        aux_grad_ratio = float(self.config.get("aux_grad_ratio", 0) or 0)
++        balance_aux = aux_grad_ratio > 0 and (use_rep_distillation or use_sats_distillation)
++        if balance_aux:
++            if not isinstance(self.actor_module, FSDP):
++                raise ValueError("aux_grad_ratio needs the FSDP1 actor")
++            if use_att_distillation or rep_distillation_only:
++                raise ValueError("aux_grad_ratio balances the policy loss against rep or SATS terms; att distillation and rep-only training are not supported")
++            if float(self.config.get("sats_balance_ratio", 0) or 0) > 0:
++                raise ValueError("aux_grad_ratio and sats_balance_ratio are exclusive")
++            if any(int(self.config.get(k, 0) or 0) for k in ("rep_coef_decay_steps", "token_coef_ramp_steps", "sats_coef_decay_steps")):
++                raise ValueError("aux_grad_ratio needs constant term weights: set the crossfade and decay steps to 0")
++        step_rep_distillation, step_sats_distillation = use_rep_distillation, use_sats_distillation
++
+         if data.meta_info.get("teacher_targets_local", False):
+             from verl.utils import teacher_target_cache
+ 
+@@ -1248,8 +1262,16 @@ class DataParallelPPOActor(BasePPOActor):
+                     micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
+ 
+                 self.actor_optimizer.zero_grad()
+-
+-                for micro_batch in micro_batches:
++                params = [p for group in self.actor_optimizer.param_groups for p in group["params"]]
++                main_grads = None
++
++                phases = ("main", "aux") if balance_aux else (None,)
++                for phase, micro_batch in [(ph, mb) for ph in phases for mb in micro_batches]:
++                    if phase == "aux" and main_grads is None:
++                        main_grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
++                        self.actor_optimizer.zero_grad(set_to_none=False)
++                    use_rep_distillation = step_rep_distillation and phase != "main"
++                    use_sats_distillation = step_sats_distillation and phase != "main"
+                     micro_batch = micro_batch.to(get_device_id())
+                     micro_batch_metrics = {}
+                     model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
+@@ -1278,6 +1300,8 @@ class DataParallelPPOActor(BasePPOActor):
+                     att_loss = None
+                     sats_loss = None
+                     sats_anchor = None
++                    sats_term = None
++                    aux_rep_term = None
+                     sats_recording = self._sats_capture.recording() if use_sats_distillation else nullcontext()
+                     with grad_ckpt_ctx, sats_recording:
+                         if not rep_distillation_only:
+@@ -1634,7 +1658,9 @@ class DataParallelPPOActor(BasePPOActor):
+                                     _rs = max(0.0, 1.0 - _rstep / float(rep_decay))
+                                 rep_term = rep_term * _rs
+                                 micro_batch_metrics["actor/rep_coef_scale"] = _rs
+-                            if policy_loss is None:
++                            if balance_aux:
++                                aux_rep_term = rep_term
++                            elif policy_loss is None:
+                                 policy_loss = rep_term
+                             else:
+                                 policy_loss = policy_loss + rep_term
+@@ -1720,7 +1746,7 @@ class DataParallelPPOActor(BasePPOActor):
+                         )
+                         micro_batch_metrics.update(sats_metrics)
+                         micro_batch_metrics["actor/sats_loss"] = sats_loss.detach().item() * loss_scale_factor
+-                        sats_coef = self._sats_balance_coef(pg_loss, sats_loss)
++                        sats_coef = 1.0 if balance_aux else self._sats_balance_coef(pg_loss, sats_loss)
+                         if sats_coef is None:
+                             sats_coef = float(data.meta_info.get("sats_coef", sats_cfg.coef))
+                         micro_batch_metrics["actor/sats_coef"] = sats_coef
+@@ -1742,11 +1768,27 @@ class DataParallelPPOActor(BasePPOActor):
+                             sats_term = sats_term * _ss
+                             micro_batch_metrics["actor/sats_coef_scale"] = _ss
+                         total_loss = sats_term if total_loss is None else total_loss + sats_term
++                    if phase == "main":
++                        total_loss = policy_loss
++                    elif phase == "aux":
++                        aux_terms = [t for t in (aux_rep_term, sats_term) if t is not None]
++                        if not aux_terms:
++                            raise ValueError("aux_grad_ratio is set but this micro-batch has no rep or SATS term")
++                        total_loss = sum(aux_terms[1:], aux_terms[0]) + 0.0 * policy_loss
+ 
+                     (total_loss * loss_scale_factor).backward()
+ 
++                    if phase == "aux":
++                        micro_batch_metrics = {k: v for k, v in micro_batch_metrics.items() if k.startswith(("rep/", "sats/", "actor/rep", "actor/sats"))}
+                     append_to_dict(metrics, micro_batch_metrics)
+ 
++                if balance_aux:
++                    stats = grad_stats(main_grads, [p.grad for p in params], group=self.actor_module.process_group)
++                    coef, balance_metrics = balance_coef(stats, aux_grad_ratio)
++                    combine_into_grads(params, main_grads, coef)
++                    append_to_dict(metrics, balance_metrics)
++                    main_grads = None
++
+                 grad_norm = self._optimizer_step()
+                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
+                 append_to_dict(metrics, mini_batch_metrics)
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 7a5435c..29a0a79 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -113,6 +113,7 @@ class ActorConfig(BaseConfig):
+         sats_follows_token_ramp (bool): Scale the SATS term by the token channel's crossfade weight; ignored when ``sats_coef_decay_steps`` is set.
+         teacher_targets_local (bool): Keep the teacher's representation and SATS targets in the colocated worker instead of returning them through the driver.
+         sats_balance_ratio (float): When positive, each micro-batch's SATS coefficient is |policy loss| / (ratio * SATS loss), replacing ``sats_coef`` and ``sats_coef_by_domain``.
++        aux_grad_ratio (float): When positive, the rep and SATS terms are accumulated in a second pass and scaled so their gradient norm is 1/ratio of the policy gradient's, before clipping.
+         aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
+     """
+ 
+@@ -196,6 +197,7 @@ class ActorConfig(BaseConfig):
+     sats_follows_token_ramp: bool = False
+     teacher_targets_local: bool = False
+     sats_balance_ratio: float = 0.0
++    aux_grad_ratio: float = 0.0
+     aux_domains: Optional[list[str]] = None
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)

@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 22 Oct 2026 09:25:24 +0000
+Subject: [PATCH 31/33] latent-mopd: aux_grad_split_joint with SATS, the value
+ relation and a rep term
+
+The unit sum of the SATS and value-relation gradients is normalised, the unit rep gradient weighted by
+aux_grad_rep_weight is added, and that sum is balanced to the policy gradient. The normalised SATS and
+value-relation direction waits on the host while the rep term runs.
+---
+ verl/verl/utils/aux_grad_balance.py | 13 ++++++-----
+ verl/verl/workers/actor/dp_actor.py | 35 +++++++++++++++++++++++++----
+ verl/verl/workers/config/actor.py   |  2 ++
+ 3 files changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/verl/verl/utils/aux_grad_balance.py b/verl/verl/utils/aux_grad_balance.py
+index a3cbb53..2b5a163 100644
+--- a/verl/verl/utils/aux_grad_balance.py
++++ b/verl/verl/utils/aux_grad_balance.py
+@@ -49,21 +49,22 @@ def fold_into_main(params, main_grads, coef: float) -> list:
+     return folded
+ 
+ 
+-def stash_unit(params, sq: torch.Tensor) -> list:
+-    """Each parameter's current gradient divided by the norm ``sqrt(sq)``, as a copy, with the current gradient zeroed."""
++def stash_unit(params, sq: torch.Tensor, device=None) -> list:
++    """Each parameter's current gradient divided by the norm ``sqrt(sq)``, as a copy (moved to ``device`` when given), with the current gradient zeroed."""
+     norm = sq.sqrt().item()
+     unit = []
+     for p in params:
+         if p.grad is None:
+             unit.append(None)
+             continue
+-        unit.append(p.grad.detach().div(norm) if norm > 0 else torch.zeros_like(p.grad))
++        u = p.grad.detach().div(norm) if norm > 0 else torch.zeros_like(p.grad)
++        unit.append(u if device is None else u.to(device))
+         p.grad.zero_()
+     return unit
+ 
+ 
+-def add_unit_to_grads(params, unit, sq: torch.Tensor) -> None:
+-    """Set each parameter's gradient to itself divided by the norm ``sqrt(sq)`` plus its stashed unit gradient."""
++def add_unit_to_grads(params, unit, sq: torch.Tensor, weight: float = 1.0) -> None:
++    """Set each parameter's gradient to ``weight`` times itself divided by the norm ``sqrt(sq)``, plus its stashed unit gradient."""
+     norm = sq.sqrt().item()
+     for p, u in zip(params, unit):
+         if p.grad is None:
+@@ -72,6 +73,8 @@ def add_unit_to_grads(params, unit, sq: torch.Tensor) -> None:
+             continue
+         if norm > 0:
+             p.grad.div_(norm)
++            if weight != 1.0:
++                p.grad.mul_(weight)
+         else:
+             p.grad.zero_()
+         if u is not None:
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 7552632..59ce5fa 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1182,13 +1182,18 @@ class DataParallelPPOActor(BasePPOActor):
+             if any(int(self.config.get(k, 0) or 0) for k in ("rep_coef_decay_steps", "token_coef_ramp_steps", "sats_coef_decay_steps")):
+                 raise ValueError("aux_grad_ratio needs constant term weights: set the crossfade and decay steps to 0")
+         step_rep_distillation, step_sats_distillation = use_rep_distillation, use_sats_distillation
+-        if use_vrel_distillation and (not balance_aux or use_rep_distillation):
+-            raise ValueError("sats_value_relation needs aux_grad_ratio and no rep term")
++        joint_cfg = bool(self.config.get("aux_grad_split", False)) and bool(self.config.get("aux_grad_split_joint", False))
++        if use_vrel_distillation and (not balance_aux or (use_rep_distillation and not joint_cfg)):
++            raise ValueError("sats_value_relation needs aux_grad_ratio, and aux_grad_split_joint when the rep term is on")
+         split_aux = balance_aux and bool(self.config.get("aux_grad_split", False)) and use_sats_distillation and (use_rep_distillation or use_vrel_distillation)
+         if split_aux and (aux_grad_ratio < 1 or aux_grad_probe_scale > 0):
+             raise ValueError("aux_grad_split needs aux_grad_ratio >= 1 and no aux_grad_probe_scale")
+         second_term = "vrel" if use_vrel_distillation else "rep"
+         split_joint = split_aux and bool(self.config.get("aux_grad_split_joint", False))
++        third_term = "rep" if split_joint and use_vrel_distillation and use_rep_distillation else None
++        rep_weight = float(self.config.get("aux_grad_rep_weight", 1.0))
++        if third_term and rep_weight <= 0:
++            raise ValueError(f"aux_grad_rep_weight must be positive, got {rep_weight}")
+ 
+         if data.meta_info.get("teacher_targets_local", False):
+             from verl.utils import teacher_target_cache
+@@ -1285,8 +1290,9 @@ class DataParallelPPOActor(BasePPOActor):
+                 params = [p for group in self.actor_optimizer.param_groups for p in group["params"]]
+                 main_grads = None
+ 
+-                phases = ("main", "sats", second_term) if split_aux else ("main", "aux") if balance_aux else (None,)
++                phases = ("main", "sats", second_term) + ((third_term,) if third_term else ()) if split_aux else ("main", "aux") if balance_aux else (None,)
+                 main_sq = None
++                sats_unit = attn_unit = None
+                 for phase, micro_batch in [(ph, mb) for ph in phases for mb in micro_batches]:
+                     if phase != "main" and phase is not None and main_grads is None:
+                         main_grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
+@@ -1302,6 +1308,19 @@ class DataParallelPPOActor(BasePPOActor):
+                         else:
+                             main_grads = fold_into_main(params, main_grads, coef)
+                             append_to_dict(metrics, term_metrics(balance_metrics, "sats"))
++                    if phase == third_term and sats_unit is not None:
++                        second = grad_stats(sats_unit, [p.grad for p in params], group=self.actor_module.process_group)
++                        second_norm = second[1].sqrt().item()
++                        joint_metrics[f"actor/grad_norm_{second_term}"] = second_norm
++                        joint_metrics[f"actor/sats_{second_term}_grad_cos"] = second[2].item() / second_norm if second_norm > 0 else 0.0
++                        add_unit_to_grads(params, sats_unit, second[1])
++                        sats_unit = None
++                        attn = grad_stats(main_grads, [p.grad for p in params], group=self.actor_module.process_group)
++                        attn_norm, main_norm = attn[1].sqrt().item(), main_sq.sqrt().item()
++                        joint_metrics["actor/grad_norm_attn"] = attn_norm
++                        joint_metrics["actor/attn_main_grad_cos"] = attn[2].item() / (main_norm * attn_norm) if main_norm > 0 and attn_norm > 0 else 0.0
++                        # held on the host while the rep term runs, so its backward peaks no higher than without the stash
++                        attn_unit = stash_unit(params, attn[1], device="cpu")
+                     use_rep_distillation = step_rep_distillation and phase in (None, "aux", "rep")
+                     use_sats_distillation = step_sats_distillation and phase in (None, "aux", "sats", "vrel")
+                     use_attention_term = use_sats_distillation and phase != "vrel"
+@@ -1842,7 +1861,15 @@ class DataParallelPPOActor(BasePPOActor):
+                     append_to_dict(metrics, micro_batch_metrics)
+ 
+                 if balance_aux:
+-                    if split_joint:
++                    if attn_unit is not None:
++                        attn_unit = [None if u is None else u.to(get_device_id()) for u in attn_unit]
++                        third = grad_stats(attn_unit, [p.grad for p in params], group=self.actor_module.process_group)
++                        third_norm = third[1].sqrt().item()
++                        joint_metrics[f"actor/grad_norm_{third_term}"] = third_norm
++                        joint_metrics[f"actor/attn_{third_term}_grad_cos"] = third[2].item() / third_norm if third_norm > 0 else 0.0
++                        add_unit_to_grads(params, attn_unit, third[1], rep_weight)
++                        attn_unit = None
++                    elif split_joint:
+                         second = grad_stats(sats_unit, [p.grad for p in params], group=self.actor_module.process_group)
+                         second_norm = second[1].sqrt().item()
+                         joint_metrics[f"actor/grad_norm_{second_term}"] = second_norm
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 6daaad7..7b2c8d0 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -118,6 +118,7 @@ class ActorConfig(BaseConfig):
+         aux_grad_probe_scale (float): When positive with aux_grad_ratio, the auxiliary gradient is measured but not applied and the policy gradient of those steps is scaled by this value.
+         aux_grad_split (bool): With aux_grad_ratio, SATS and a second term (rep, or the value relation of sats_value_relation) on a step, each term's gradient is scaled to the policy gradient's norm on its own (SATS first) before the three are summed.
+         aux_grad_split_joint (bool): With aux_grad_split, the SATS and second-term gradients are each scaled to unit norm and summed, and the sum is scaled to 1/aux_grad_ratio of the policy gradient's norm, instead of scaling each term to the policy gradient's norm.
++        aux_grad_rep_weight (float): With aux_grad_split_joint, sats_value_relation and a rep term, the unit rep gradient is weighted this many times the unit sum of the SATS and value-relation gradients before that sum is balanced to the policy gradient.
+         aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
+     """
+ 
+@@ -214,6 +215,7 @@ class ActorConfig(BaseConfig):
+     aux_grad_probe_scale: float = 0.0
+     aux_grad_split: bool = False
+     aux_grad_split_joint: bool = False
++    aux_grad_rep_weight: float = 1.0
+     aux_domains: Optional[list[str]] = None
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)

@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 22 Oct 2026 06:34:13 +0000
+Subject: [PATCH 30/33] latent-mopd: declare sats_target_dtype
+
+---
+ verl/verl/workers/config/actor.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index ecf50e8..6daaad7 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -201,6 +201,7 @@ class ActorConfig(BaseConfig):
+     sats_sample_seed: Optional[int] = None
+     sats_seekr_heads: Optional[str] = None
+     sats_value_relation: Optional[bool] = None
++    sats_target_dtype: Optional[str] = None
+     sats_waad_heads: Optional[str] = None
+     sats_waad_head_share: Optional[float] = None
+     sats_waad_window: Optional[int] = None

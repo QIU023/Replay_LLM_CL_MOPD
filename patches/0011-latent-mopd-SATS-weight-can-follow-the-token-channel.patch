@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 9 Oct 2026 21:38:36 +0000
+Subject: [PATCH 11/33] latent-mopd: SATS weight can follow the token channel's
+ crossfade
+
+With sats_follows_token_ramp the SATS term is scaled by the same per-teacher token weight as the policy term, so SATS keeps a fixed ratio to the token loss while the representation channel leads the first updates. The token weight now comes from one helper shared by both terms.
+---
+ verl/verl/workers/actor/dp_actor.py | 33 ++++++++++++++++++++---------
+ verl/verl/workers/config/actor.py   |  2 ++
+ 2 files changed, 25 insertions(+), 10 deletions(-)
+
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 5b5f086..0825766 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1085,6 +1085,25 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+         return log_probs, entropys, topk_ids_tensor, topk_log_probs_tensor
+ 
++    def _token_coef_scale(self):
++        """Token-channel crossfade weight of the current update, or None without a ramp."""
++        token_ramp = int(self.config.get("token_coef_ramp_steps", 0) or 0)
++        if token_ramp <= 0:
++            return None
++        step = float(getattr(self, "_sched_step", 0))
++        if str(self.config.get("rep_sched_style", "linear")) == "hard":
++            return 0.0 if step < token_ramp else 1.0
++        return min(1.0, step / float(token_ramp))
++
++    def _sats_coef_scale(self):
++        """SATS weight of the current update: decaying, following the token ramp, or None when constant."""
++        sats_decay = int(self.config.get("sats_coef_decay_steps", 0) or 0)
++        if sats_decay > 0:
++            return max(0.0, 1.0 - float(getattr(self, "_sched_step", 0)) / float(sats_decay))
++        if self.config.get("sats_follows_token_ramp", False):
++            return self._token_coef_scale()
++        return None
++
+     @GPUMemoryLogger(role="dp actor", logger=logger)
+     def update_policy(self, data: DataProto):
+         # LastOPD crossfade: one update_policy call = one training step; drives the schedule below
+@@ -1374,13 +1393,8 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+                             # LastOPD crossfade (token side): pg coef ramps 0 -> 1 over the first
+                             # token_coef_ramp_steps steps (linear, or a step function with rep_sched_style=hard)
+-                            token_ramp = int(self.config.get("token_coef_ramp_steps", 0) or 0)
+-                            if token_ramp > 0:
+-                                _step_now = float(getattr(self, "_sched_step", 0))
+-                                if str(self.config.get("rep_sched_style", "linear")) == "hard":
+-                                    _ts = 0.0 if _step_now < token_ramp else 1.0
+-                                else:
+-                                    _ts = min(1.0, _step_now / float(token_ramp))
++                            _ts = self._token_coef_scale()
++                            if _ts is not None:
+                                 policy_loss = policy_loss * _ts
+                                 micro_batch_metrics["actor/token_coef_scale"] = _ts
+ 
+@@ -1700,9 +1714,8 @@ class DataParallelPPOActor(BasePPOActor):
+                         total_loss = att_term if total_loss is None else total_loss + att_term
+                     if sats_loss is not None:
+                         sats_term = sats_loss * float(data.meta_info.get("sats_coef", sats_cfg.coef))
+-                        sats_decay = int(self.config.get("sats_coef_decay_steps", 0) or 0)
+-                        if sats_decay > 0:
+-                            _ss = max(0.0, 1.0 - float(getattr(self, "_sched_step", 0)) / float(sats_decay))
++                        _ss = self._sats_coef_scale()
++                        if _ss is not None:
+                             sats_term = sats_term * _ss
+                             micro_batch_metrics["actor/sats_coef_scale"] = _ss
+                         total_loss = sats_term if total_loss is None else total_loss + sats_term
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 58229dc..ec9d8de 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -110,6 +110,7 @@ class ActorConfig(BaseConfig):
+         sats_* : SATS knobs; ``None`` keeps the default of ``sats_oprd.config.SatsConfig``.
+         sats_coef_decay_steps (int): SATS weight falls linearly from 1 to 0 over this many updates of the active teacher; 0 keeps it constant.
+         sats_coef_by_domain (dict[str, float]): Fixed SATS coefficient for each domain's batches, replacing ``sats_coef``.
++        sats_follows_token_ramp (bool): Scale the SATS term by the token channel's crossfade weight; ignored when ``sats_coef_decay_steps`` is set.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -189,6 +190,7 @@ class ActorConfig(BaseConfig):
+     sats_head_groups: Optional[int] = None
+     sats_coef_decay_steps: int = 0
+     sats_coef_by_domain: Optional[dict[str, float]] = None
++    sats_follows_token_ramp: bool = False
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1

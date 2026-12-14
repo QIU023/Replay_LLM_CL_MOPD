@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sat, 10 Oct 2026 09:40:08 +0000
+Subject: [PATCH 13/33] latent-mopd: balance the SATS term to a fixed ratio of
+ the policy loss in every micro-batch
+
+With sats_balance_ratio r > 0, the SATS coefficient of each micro-batch is |policy loss| / (r * SATS loss), so lambda * L_SATS : L_policy stays at 1:r on every step instead of drifting as the SATS loss falls.
+---
+ verl/verl/workers/actor/dp_actor.py | 15 +++++++++++++--
+ verl/verl/workers/config/actor.py   |  2 ++
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 60b7eac..b4390e1 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1104,6 +1104,13 @@ class DataParallelPPOActor(BasePPOActor):
+             return self._token_coef_scale()
+         return None
+ 
++    def _sats_balance_coef(self, pg_loss, sats_loss):
++        """SATS coefficient that makes this micro-batch's SATS term 1/sats_balance_ratio of |policy loss|, or None when no ratio is set."""
++        ratio = float(self.config.get("sats_balance_ratio", 0) or 0)
++        if ratio <= 0 or pg_loss is None:
++            return None
++        return abs(float(pg_loss)) / (ratio * max(float(sats_loss), 1e-12))
++
+     @GPUMemoryLogger(role="dp actor", logger=logger)
+     def update_policy(self, data: DataProto):
+         # LastOPD crossfade: one update_policy call = one training step; drives the schedule below
+@@ -1266,6 +1273,7 @@ class DataParallelPPOActor(BasePPOActor):
+                         loss_scale_factor = 1 / self.gradient_accumulation
+ 
+                     policy_loss = None
++                    pg_loss = None
+                     student_repr_from_forward = None
+                     att_loss = None
+                     sats_loss = None
+@@ -1712,7 +1720,10 @@ class DataParallelPPOActor(BasePPOActor):
+                         )
+                         micro_batch_metrics.update(sats_metrics)
+                         micro_batch_metrics["actor/sats_loss"] = sats_loss.detach().item() * loss_scale_factor
+-                        micro_batch_metrics["actor/sats_coef"] = float(data.meta_info.get("sats_coef", sats_cfg.coef))
++                        sats_coef = self._sats_balance_coef(pg_loss, sats_loss)
++                        if sats_coef is None:
++                            sats_coef = float(data.meta_info.get("sats_coef", sats_cfg.coef))
++                        micro_batch_metrics["actor/sats_coef"] = sats_coef
+ 
+                     if policy_loss is None and att_loss is None and sats_loss is None:
+                         raise ValueError(
+@@ -1725,7 +1736,7 @@ class DataParallelPPOActor(BasePPOActor):
+                         att_term = att_loss * att_distillation_coef
+                         total_loss = att_term if total_loss is None else total_loss + att_term
+                     if sats_loss is not None:
+-                        sats_term = sats_loss * float(data.meta_info.get("sats_coef", sats_cfg.coef))
++                        sats_term = sats_loss * sats_coef
+                         _ss = self._sats_coef_scale()
+                         if _ss is not None:
+                             sats_term = sats_term * _ss
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 2c274e0..8d37949 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -112,6 +112,7 @@ class ActorConfig(BaseConfig):
+         sats_coef_by_domain (dict[str, float]): Fixed SATS coefficient for each domain's batches, replacing ``sats_coef``.
+         sats_follows_token_ramp (bool): Scale the SATS term by the token channel's crossfade weight; ignored when ``sats_coef_decay_steps`` is set.
+         teacher_targets_local (bool): Keep the teacher's representation and SATS targets in the colocated worker instead of returning them through the driver.
++        sats_balance_ratio (float): When positive, each micro-batch's SATS coefficient is |policy loss| / (ratio * SATS loss), replacing ``sats_coef`` and ``sats_coef_by_domain``.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -193,6 +194,7 @@ class ActorConfig(BaseConfig):
+     sats_coef_by_domain: Optional[dict[str, float]] = None
+     sats_follows_token_ramp: bool = False
+     teacher_targets_local: bool = False
++    sats_balance_ratio: float = 0.0
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1

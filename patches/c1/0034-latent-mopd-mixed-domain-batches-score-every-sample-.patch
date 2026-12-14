@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Wed, 28 Oct 2026 09:26:18 +0000
+Subject: [PATCH] latent-mopd: mixed-domain batches score every sample with its
+ own domain's teacher
+
+reward_model.model.mixed_domain_batches lifts the domain-pure assertion; compute_rm_score is then called once per domain on that domain's samples (teacher_idx set, padded to the reward workers' divisor) and the outputs are put back in batch order. The per-domain std scaling of token_reward_domain_std already groups by the domain column. latent_mopd/teacher_samples/<domain> logs every teacher's sample count; reward_model.model.routing_dump saves two samples per domain of the first step with their teacher's log-probs on the student's top-k ids. Off by default: earlier runs are unchanged.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 42 ++++++++++++++++++++++++++--
+ 1 file changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 1646249..7ac4281 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -971,6 +971,40 @@ class RayPPOTrainer:
+         )
+         metrics.update(global_balance_stats)
+ 
++    def _routed_rm_score(self, batch: DataProto, teacher_domains: list, metrics: dict) -> DataProto:
++        """Teacher outputs of a batch that mixes domains: every domain's samples scored by that domain's teacher, returned in batch order."""
++        domain = np.asarray(batch.non_tensor_batch["domain"])
++        unknown = set(domain.tolist()) - set(teacher_domains)
++        assert not unknown, f"no teacher for domains {unknown}"
++        order, parts = [], []
++        for name in teacher_domains:
++            idx = np.flatnonzero(domain == name)
++            if len(idx) == 0:
++                continue
++            sub = batch.select_idxs(idx)
++            sub.meta_info = dict(batch.meta_info, teacher_idx=teacher_domains.index(name))
++            sub, pad = pad_dataproto_to_divisor(sub, self.rm_wg.world_size)
++            out = unpad_dataproto(self.rm_wg.compute_rm_score(sub), pad).to("cpu")
++            parts.append(DataProto(batch=out.batch, non_tensor_batch=out.non_tensor_batch, meta_info={}))
++            order.append(idx)
++            metrics[f"latent_mopd/teacher_samples/{name}"] = len(idx)
++        merged = DataProto.concat(parts).select_idxs(np.argsort(np.concatenate(order)))
++        dump = self.config.reward_model.model.get("routing_dump", None)
++        if dump and not os.path.exists(dump):
++            self._dump_routing(batch, merged, domain, dump)
++        return merged
++
++    def _dump_routing(self, batch: DataProto, teacher_data: DataProto, domain: np.ndarray, path: str):
++        """Save two samples of every domain with their routed teacher's log-probs on the student's top-k ids, for a check against each expert's own forward."""
++        keep = np.concatenate([np.flatnonzero(domain == d)[:2] for d in dict.fromkeys(domain.tolist())])
++        rows = torch.as_tensor(keep)
++        keys = ("input_ids", "attention_mask", "position_ids", "responses", "response_mask", "student_top_k_ids")
++        torch.save({"domain": domain[keep].tolist(), "teacher_paths": list(self.config.reward_model.model.paths),
++                    "teacher_domains": list(self.config.reward_model.model.domains),
++                    "teacher_temperature": float(self.config.actor_rollout_ref.rollout.get("teacher_temperature", 1.0)),
++                    **{k: batch.batch[k][rows].cpu() for k in keys},
++                    "teacher_on_student_log_probs": teacher_data.batch["teacher_on_student_log_probs"][rows].cpu()}, path)
++
+     def fit(self):
+         """
+         The training loop of PPO.
+@@ -1053,7 +1087,8 @@ class RayPPOTrainer:
+                 batch: DataProto = DataProto.from_single_dict(batch_dict)
+ 
+                 active_domain = None
+-                if teacher_domains:
++                mixed_domains = bool(self.config.reward_model.model.get("mixed_domain_batches", False))
++                if teacher_domains and not mixed_domains:
+                     batch_domains = set(batch.non_tensor_batch["domain"].tolist())
+                     assert len(batch_domains) == 1, f"routed teachers need domain-pure batches, got {batch_domains}"
+                     active_domain = batch_domains.pop()
+@@ -1245,7 +1280,10 @@ class RayPPOTrainer:
+                                 batch.meta_info["teacher_targets_local"] = True
+ 
+                             with marked_timer("compute_rm_score", timing_raw, color="magenta"):
+-                                teacher_data = self.rm_wg.compute_rm_score(batch)
++                                if mixed_domains and teacher_domains:
++                                    teacher_data = self._routed_rm_score(batch, teacher_domains, metrics)
++                                else:
++                                    teacher_data = self.rm_wg.compute_rm_score(batch)
+                                 batch = batch.union(teacher_data)
+                                 if self.config.actor_rollout_ref.actor.get("use_sats_distillation", False):
+                                     from sats_oprd.integration import adopt_teacher_regions

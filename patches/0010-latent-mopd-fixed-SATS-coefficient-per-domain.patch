@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 9 Oct 2026 07:32:49 +0000
+Subject: [PATCH 10/33] latent-mopd: fixed SATS coefficient per domain
+
+sats_coef_by_domain maps each domain to a SATS coefficient that holds for the whole run; the trainer passes the active domain's value as sats_coef in the batch meta_info and the actor uses it in place of sats_coef. Domains differ in SATS loss scale by about ten times, so one coefficient cannot keep every domain at the same ratio to its token loss.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 3 +++
+ verl/verl/workers/actor/dp_actor.py  | 4 ++--
+ verl/verl/workers/config/actor.py    | 2 ++
+ 3 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 7d4772b..c604939 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1173,6 +1173,9 @@ class RayPPOTrainer:
+                                 batch.meta_info["teacher_idx"] = teacher_domains.index(active_domain)
+                             batch.meta_info["use_sats_distillation"] = sats_active and retain_idx is None
+                             batch.meta_info["sats_active"] = sats_active
++                            sats_coef_by_domain = self.config.actor_rollout_ref.actor.get("sats_coef_by_domain", None)
++                            if sats_active and sats_coef_by_domain and active_domain is not None:
++                                batch.meta_info["sats_coef"] = float(sats_coef_by_domain[active_domain])
+                             batch.meta_info["log_prob_top_k"] = top_k
+                             batch.meta_info["top_k_strategy"] = strategy
+                             batch.meta_info["kl_estimator"] = kl_estimator
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 2a0ac4a..5b5f086 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1686,7 +1686,7 @@ class DataParallelPPOActor(BasePPOActor):
+                         )
+                         micro_batch_metrics.update(sats_metrics)
+                         micro_batch_metrics["actor/sats_loss"] = sats_loss.detach().item() * loss_scale_factor
+-                        micro_batch_metrics["actor/sats_coef"] = sats_cfg.coef
++                        micro_batch_metrics["actor/sats_coef"] = float(data.meta_info.get("sats_coef", sats_cfg.coef))
+ 
+                     if policy_loss is None and att_loss is None and sats_loss is None:
+                         raise ValueError(
+@@ -1699,7 +1699,7 @@ class DataParallelPPOActor(BasePPOActor):
+                         att_term = att_loss * att_distillation_coef
+                         total_loss = att_term if total_loss is None else total_loss + att_term
+                     if sats_loss is not None:
+-                        sats_term = sats_loss * sats_cfg.coef
++                        sats_term = sats_loss * float(data.meta_info.get("sats_coef", sats_cfg.coef))
+                         sats_decay = int(self.config.get("sats_coef_decay_steps", 0) or 0)
+                         if sats_decay > 0:
+                             _ss = max(0.0, 1.0 - float(getattr(self, "_sched_step", 0)) / float(sats_decay))
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index d146587..58229dc 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -109,6 +109,7 @@ class ActorConfig(BaseConfig):
+         use_sats_distillation (bool): Whether to add the SATS region-pooled attention transfer loss.
+         sats_* : SATS knobs; ``None`` keeps the default of ``sats_oprd.config.SatsConfig``.
+         sats_coef_decay_steps (int): SATS weight falls linearly from 1 to 0 over this many updates of the active teacher; 0 keeps it constant.
++        sats_coef_by_domain (dict[str, float]): Fixed SATS coefficient for each domain's batches, replacing ``sats_coef``.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -187,6 +188,7 @@ class ActorConfig(BaseConfig):
+     sats_chunk: Optional[int] = None
+     sats_head_groups: Optional[int] = None
+     sats_coef_decay_steps: int = 0
++    sats_coef_by_domain: Optional[dict[str, float]] = None
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1

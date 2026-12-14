@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sat, 17 Oct 2026 10:28:52 +0000
+Subject: [PATCH 25/33] latent-mopd: declare the WAAD knobs on the actor config
+
+---
+ verl/verl/workers/config/actor.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index ae56db9..6e7e159 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -198,6 +198,9 @@ class ActorConfig(BaseConfig):
+     sats_sample_seed: Optional[int] = None
+     sats_seekr_heads: Optional[str] = None
+     sats_value_relation: Optional[bool] = None
++    sats_waad_heads: Optional[str] = None
++    sats_waad_head_share: Optional[float] = None
++    sats_waad_window: Optional[int] = None
+     sats_coef_decay_steps: int = 0
+     sats_coef_by_domain: Optional[dict[str, float]] = None
+     sats_follows_token_ramp: bool = False

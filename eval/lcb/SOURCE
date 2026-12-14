@@ -1,0 +1,1 @@
+Copied from LiveCodeBench (MIT, see LICENSE) at commit 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24: lcb_runner/evaluation/{testing_util,compute_code_generation_metrics,pass_k_utils}.py; imports made package-relative.

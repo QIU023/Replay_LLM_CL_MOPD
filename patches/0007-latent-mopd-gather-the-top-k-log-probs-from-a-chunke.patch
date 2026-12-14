@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 9 Oct 2026 02:13:19 +0000
+Subject: [PATCH 07/33] latent-mopd: gather the top-k log-probs from a chunked
+ log_softmax that writes its gradient into the logits
+
+The actor took log_softmax over the full vocabulary for every token and gathered the target and top-k entries, holding a (tokens, vocab) fp32 output and two gather gradients of the same size. gather_log_softmax computes 4,096 rows at a time, keeps only the gathered values, recomputes each chunk in backward and writes the gradient into the logits tensor. Forward values and gradients are bitwise identical to the full log_softmax on an A100 (10,000 and 16,384 rows with backward, 24,576 and 33,500 rows forward); the extra peak memory is 7.0 GiB instead of 17-28 GiB. The full version ran out of memory at step 9 of the sequential code stage on a micro-batch of about 33,500 tokens.
+---
+ verl/verl/utils/torch_functional.py | 30 +++++++++++++++++++++++++++++
+ verl/verl/workers/actor/dp_actor.py | 18 +++--------------
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+
+diff --git a/verl/verl/utils/torch_functional.py b/verl/verl/utils/torch_functional.py
+index 5ed3be0..c4628a6 100644
+--- a/verl/verl/utils/torch_functional.py
++++ b/verl/verl/utils/torch_functional.py
+@@ -160,6 +160,36 @@ def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 20
+     return entropy
+ 
+ 
++GATHER_LOG_SOFTMAX_CHUNK = 4096
++
++
++class _GatherLogSoftmax(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, logits, index, chunk_size):
++        out = logits.new_empty(index.shape)
++        for start in range(0, logits.shape[0], chunk_size):
++            rows = slice(start, start + chunk_size)
++            out[rows] = torch.log_softmax(logits[rows], dim=-1).gather(-1, index[rows])
++        ctx.save_for_backward(logits, index)
++        ctx.chunk_size = chunk_size
++        return out
++
++    @staticmethod
++    def backward(ctx, grad_out):
++        logits, index = ctx.saved_tensors
++        for start in range(0, logits.shape[0], ctx.chunk_size):
++            rows = slice(start, start + ctx.chunk_size)
++            log_probs = torch.log_softmax(logits[rows], dim=-1)
++            grad_log_probs = torch.zeros_like(log_probs).scatter_add_(-1, index[rows], grad_out[rows])
++            logits[rows] = torch._log_softmax_backward_data(grad_log_probs, log_probs, -1, logits.dtype)
++        return logits, None, None
++
++
++def gather_log_softmax(logits: torch.Tensor, index: torch.Tensor, chunk_size: int = GATHER_LOG_SOFTMAX_CHUNK) -> torch.Tensor:
++    """log_softmax of 2-D logits over the last dim gathered at index, chunk_size rows at a time; backward overwrites logits with its gradient."""
++    return _GatherLogSoftmax.apply(logits, index, chunk_size)
++
++
+ def masked_sum(values, mask, axis=None):
+     """Compute mean of tensor with a masked values."""
+     # If NaNs exist out of mask, replace NaNs in values with a value that
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 1155fec..fdb38c1 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -554,20 +554,8 @@ class DataParallelPPOActor(BasePPOActor):
+                     if calculate_entropy:
+                         inplace_backward = False
+                     
+-                    # Optimization: when top_k > 0, compute log_softmax once and gather both
+-                    # log_probs and topk_log_probs to avoid duplicate computation and gradient
+-                    # issues from inplace operations
+                     need_topk = top_k > 0
+-                    if need_topk:
+-                        # Compute log_softmax once for both target and topk tokens
+-                        # Note: we don't use inplace_backward here to ensure correct gradients
+-                        # when both log_probs and topk_log_probs are needed
+-                        log_probs_all = torch.log_softmax(logits_rmpad, dim=-1)
+-                        # Gather log_probs for target tokens
+-                        log_probs = log_probs_all.gather(
+-                            dim=-1, index=input_ids_rmpad_rolled.unsqueeze(-1)
+-                        ).squeeze(-1)
+-                    else:
++                    if not need_topk:
+                         log_probs = logprobs_from_logits(
+                             logits=logits_rmpad,
+                             labels=input_ids_rmpad_rolled,
+@@ -625,8 +613,8 @@ class DataParallelPPOActor(BasePPOActor):
+                              # Legacy/Resample behavior
+                              _, topk_ids = torch.topk(logits_rmpad, k=top_k, dim=-1)
+ 
+-                        # Use pre-computed log_probs_all (always available when need_topk=True)
+-                        topk_log_probs = log_probs_all.gather(dim=-1, index=topk_ids)
++                        gathered = verl_F.gather_log_softmax(logits_rmpad, torch.cat([input_ids_rmpad_rolled.unsqueeze(-1), topk_ids], dim=-1))
++                        log_probs, topk_log_probs = gathered[:, 0], gathered[:, 1:]
+ 
+                 # gather log_prob if sp > 1
+                 if self.use_ulysses_sp:

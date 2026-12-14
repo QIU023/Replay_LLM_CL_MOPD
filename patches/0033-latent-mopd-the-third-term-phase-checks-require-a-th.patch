@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 22 Oct 2026 12:00:23 +0000
+Subject: [PATCH 33/33] latent-mopd: the third-term phase checks require a
+ third term
+
+On a step without auxiliary terms the only phase is None, which matched third_term = None and read rep targets
+that were never stashed (a11r1-l28 smoke, its new-domain step).
+---
+ verl/verl/workers/actor/dp_actor.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 3a83efc..d9ff43f 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1296,7 +1296,7 @@ class DataParallelPPOActor(BasePPOActor):
+                 # the rep targets reach the device only for the rep phase; .to() moves micro-batches in place, so earlier phases would keep every one resident
+                 rep_targets = [mb.batch.pop("teacher_last_hidden_repr") for mb in micro_batches] if third_term else None
+                 for phase, mb_idx, micro_batch in [(ph, i, mb) for ph in phases for i, mb in enumerate(micro_batches)]:
+-                    if phase == third_term:
++                    if third_term and phase == third_term:
+                         micro_batch.batch["teacher_last_hidden_repr"] = rep_targets[mb_idx].to(get_device_id())
+                         rep_targets[mb_idx] = None
+                     if phase != "main" and phase is not None and main_grads is None:
+@@ -1313,7 +1313,7 @@ class DataParallelPPOActor(BasePPOActor):
+                         else:
+                             main_grads = fold_into_main(params, main_grads, coef)
+                             append_to_dict(metrics, term_metrics(balance_metrics, "sats"))
+-                    if phase == third_term and sats_unit is not None:
++                    if third_term and phase == third_term and sats_unit is not None:
+                         second = grad_stats(sats_unit, [p.grad for p in params], group=self.actor_module.process_group)
+                         second_norm = second[1].sqrt().item()
+                         joint_metrics[f"actor/grad_norm_{second_term}"] = second_norm

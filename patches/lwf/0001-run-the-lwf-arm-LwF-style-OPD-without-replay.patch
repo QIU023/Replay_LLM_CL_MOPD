@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 30 Oct 2026 13:32:19 +0000
+Subject: [PATCH] run: the lwf arm, LwF-style OPD without replay
+
+The lwf arm trains every later stage on the new domain's prompts only, like a0, and adds the previous stage's model as a retention teacher on the same student responses (RETAIN in run/stage.sh): the expert and the previous model each score the responses, each term is scaled by the standard deviation of its rewards, and the two are weighted equally (retain_coef 1). It uses the base tree; no earlier prompt is stored.
+---
+ run/seq_arm.sh | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/run/seq_arm.sh b/run/seq_arm.sh
+index 42e7ada..ec4b9ba 100644
+--- a/run/seq_arm.sh
++++ b/run/seq_arm.sh
+@@ -12,6 +12,7 @@
+ #   a7r<r>       a1 + SATS + value relation, each balanced to the token gradient on its own
+ #   a11r<r>      a1 + all three terms (SATS, value relation, hidden), jointly balanced; used with -l28
+ #   er           rehearsal: a1 with every replay step trained by cross-entropy on stored expert responses (prep/er_generate.py)
++#   lwf          LwF-style OPD: no replay; the previous stage's model scores the new-domain responses as a second teacher
+ #   a1ctl        a1 with a seeded random direction of given cosine in place of the alignment gradient (data/latent_mopd/control)
+ #   joint<n>     joint MOPD from the student over every block of every domain, n passes (prep/build_extra_stages.py --joint)
+ #   jointmix<n>  joint<n> with every step mixing the domains (prep/build_joint_mixed.py)
+@@ -114,6 +115,7 @@ case "$BASE" in
+   er) KIND=replay
+       ls "$REHEARSAL_DIR"/stage[1-4]_*_expert.jsonl >/dev/null 2>&1 || { echo "er needs the stored expert responses of prep/er_generate.py in $REHEARSAL_DIR"; exit 1; }
+       ARM_ARGS+=("+reward_model.model.rehearsal_files=[$(ls "$REHEARSAL_DIR"/stage[1-4]_*_expert.jsonl | paste -sd,)]") ;;
++  lwf) KIND=retain ;;
+   a1ctl) KIND=replay; AUX=control; AUX_RATIO=1 ;;
+   a2r*) KIND=replay; AUX=sats; AUX_RATIO=${BASE#a2r} ;;
+   a3r*) KIND=replay; AUX=oprd; AUX_RATIO=${BASE#a3r} ;;

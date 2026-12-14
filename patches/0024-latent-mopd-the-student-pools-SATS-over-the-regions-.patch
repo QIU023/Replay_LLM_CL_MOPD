@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sat, 17 Oct 2026 10:26:29 +0000
+Subject: [PATCH 24/33] latent-mopd: the student pools SATS over the regions
+ the teacher re-cut when regions=waad
+
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 4 ++++
+ verl/verl/workers/fsdp_workers.py    | 9 +++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 88ee9d5..80e1e85 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1233,6 +1233,10 @@ class RayPPOTrainer:
+                             with marked_timer("compute_rm_score", timing_raw, color="magenta"):
+                                 teacher_data = self.rm_wg.compute_rm_score(batch)
+                                 batch = batch.union(teacher_data)
++                                if self.config.actor_rollout_ref.actor.get("use_sats_distillation", False):
++                                    from sats_oprd.integration import adopt_teacher_regions
++
++                                    metrics.update(adopt_teacher_regions(batch))
+ 
+                             if rep_distillation_only:
+                                 zero_reward = torch.zeros_like(batch.batch["response_mask"], dtype=torch.float32)
+diff --git a/verl/verl/workers/fsdp_workers.py b/verl/verl/workers/fsdp_workers.py
+index e6db07c..0653b3b 100644
+--- a/verl/verl/workers/fsdp_workers.py
++++ b/verl/verl/workers/fsdp_workers.py
+@@ -2735,6 +2735,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+             from sats_oprd.integration import (
+                 REGION_KEY,
+                 TEACHER_KEY,
++                TEACHER_REGION_KEY,
+                 build_capture,
+                 object_array,
+                 restore_order,
+@@ -2831,6 +2832,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+             output_teacher_attn_rows = []
+             output_teacher_sats = []
+             output_teacher_vrel = []
++            output_teacher_regions = []
+             
+             for micro_batch in micro_batches:
+                 # micro_batch is a DataProto or DataProtoItem.
+@@ -2880,6 +2882,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                     output_teacher_sats.extend(
+                         teacher_targets(teacher_sats_batch, sats_regions_batch, micro_batch["attention_mask"], sats_cfg)
+                     )
++                    if sats_cfg.regions == "waad":
++                        output_teacher_regions.append(sats_regions_batch)
+                     if teacher_vrel_batch is not None:
+                         output_teacher_vrel.extend(
+                             teacher_targets(teacher_vrel_batch, sats_regions_batch, micro_batch["attention_mask"], sats_cfg)
+@@ -2979,6 +2983,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+ 
+             teacher_sats_attn = output_teacher_sats if output_teacher_sats else None
+             teacher_sats_vrel = output_teacher_vrel if output_teacher_vrel else None
++            teacher_regions = torch.cat(output_teacher_regions, dim=0) if output_teacher_regions else None
+ 
+             if use_dynamic_bsz:
+                 from verl.utils.seqlen_balancing import restore_dynamic_batch
+@@ -3030,6 +3035,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                     teacher_sats_attn = restore_order(teacher_sats_attn, dynamic_batch_idx_list)
+                 if teacher_sats_vrel is not None:
+                     teacher_sats_vrel = restore_order(teacher_sats_vrel, dynamic_batch_idx_list)
++                if teacher_regions is not None:
++                    teacher_regions = teacher_regions[revert_indices.to(teacher_regions.device)]
+ 
+             if top_k > 0:
+                 # Reward calculation is moved to ray_trainer for top_k > 0
+@@ -3082,6 +3089,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                 tensors["teacher_last_hidden_repr"] = teacher_last_hidden_repr
+             if teacher_attn_rows is not None:
+                 tensors["teacher_attn_rows"] = teacher_attn_rows
++            if teacher_regions is not None:
++                tensors[TEACHER_REGION_KEY] = teacher_regions
+             non_tensors = {}
+             if teacher_sats_attn is not None:
+                 non_tensors[TEACHER_KEY] = object_array(teacher_sats_attn)

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 8 Oct 2026 09:59:47 +0000
+Subject: [PATCH 03/33] latent-mopd: keep the teacher hidden states out of the
+ distillation-reward dispatch
+
+compute_distillation_reward only combines top-k log-probabilities; shipping the (B, layers, T, D) teacher states to the actor workers there cost 80-90 s per step with three layers at 16k tokens. The states are restored for update_actor.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 80c0d6b..6a2da0a 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1208,7 +1208,10 @@ class RayPPOTrainer:
+                                 # for efficiency and to reduce CPU tensor ops.
+                                 # compute_distillation_reward computes S_on_T and then rm_scores.
+                                 with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
++                                    held = {key: batch.batch.pop(key) for key in ("teacher_last_hidden_repr",) if key in batch.batch.keys()}
+                                     distillation_output = self.actor_rollout_wg.compute_distillation_reward(batch)
++                                    for key, value in held.items():
++                                        batch.batch[key] = value
+                                     batch = batch.union(distillation_output)
+                         
+                         # Plot overlapping tokens for Reverse KL

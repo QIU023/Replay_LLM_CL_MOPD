@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sun, 8 Nov 2026 02:42:40 +0000
+Subject: [PATCH] latent-mopd: rep_target_shuffle permutes each sequence's
+ teacher targets over its valid compact positions before the rep loss
+
+One seeded permutation per sequence is shared by every layer, so the term keeps its targets, their norms and the gradient-norm
+balance but aligns each student position to another position's teacher state. The loss against the unshuffled targets is logged
+as rep/unshuffled_loss.
+---
+ verl/verl/utils/rep_distillation.py | 15 +++++++++++++++
+ verl/verl/workers/actor/dp_actor.py | 16 ++++++++++++++++
+ verl/verl/workers/config/actor.py   |  2 ++
+ 3 files changed, 33 insertions(+)
+
+diff --git a/verl/verl/utils/rep_distillation.py b/verl/verl/utils/rep_distillation.py
+index 621d8df..9e6014c 100644
+--- a/verl/verl/utils/rep_distillation.py
++++ b/verl/verl/utils/rep_distillation.py
+@@ -426,6 +426,21 @@ def build_compact_rep_distillation_position_mask(
+     raise ValueError(f"build_compact_rep_distillation_position_mask does not support positions={positions!r}")
+ 
+ 
++def shuffle_compact_positions(repr: torch.Tensor, position_mask: torch.Tensor, seed: int) -> torch.Tensor:
++    """Permute each sequence's valid compact positions of a ``(B, k, D)`` or ``(B, L, k, D)`` repr, one seeded permutation per sequence shared by every layer."""
++    if repr.dim() not in (3, 4) or position_mask.shape != (repr.size(0), repr.size(-2)):
++        raise ValueError(f"expected a compact repr and its (B, k) position mask, got {tuple(repr.shape)} and {tuple(position_mask.shape)}")
++    gen = torch.Generator().manual_seed(seed)
++    out = repr.clone()
++    for b in range(repr.size(0)):
++        idx = position_mask[b].nonzero(as_tuple=True)[0]
++        if idx.numel() < 2:
++            continue
++        src = idx[torch.randperm(idx.numel(), generator=gen).to(idx.device)]
++        out[b, ..., idx, :] = repr[b, ..., src, :]
++    return out
++
++
+ REP_POOL_MODES = ("none", "step")
+ 
+ 
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index d9ff43f..bd846b4 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -63,6 +63,7 @@ from verl.utils.rep_distillation import (
+     multi_layer_normalized_mse_loss,
+     pool_repr_over_regions,
+     rep_layers_is_multi,
++    shuffle_compact_positions,
+     validate_rep_distillation_layers,
+     validate_rep_distillation_positions,
+     validate_rep_pool,
+@@ -1155,6 +1156,9 @@ class DataParallelPPOActor(BasePPOActor):
+         rep_pool = validate_rep_pool(self.config.get("rep_pool", "none"))
+         if rep_pool != "none" and rep_distillation_positions != "last_k":
+             raise ValueError("rep_pool needs rep_distillation_positions=last_k")
++        rep_target_shuffle = bool(self.config.get("rep_target_shuffle", False))
++        if rep_target_shuffle and (rep_distillation_positions not in ("first_k", "last_k") or rep_pool != "none"):
++            raise ValueError("rep_target_shuffle needs rep_distillation_positions first_k or last_k and rep_pool=none")
+         # Single-layer modes ("last", "emb", "first_1") keep the 3D repr; only true
+         # multi-layer modes stack to (B, L, K, D) where size(1) is the layer count.
+         multi_layer_rep = rep_layers_is_multi(rep_distillation_layers)
+@@ -1689,6 +1693,18 @@ class DataParallelPPOActor(BasePPOActor):
+                                 micro_batch_metrics["rep/teacher_pt_initialized"] = 0.0
+                                 micro_batch_metrics["rep/projector_loaded_from_checkpoint"] = 0.0
+ 
++                            if rep_target_shuffle:
++                                with torch.no_grad():
++                                    unshuffled = multi_layer_normalized_mse_loss(
++                                        student_repr.detach(),
++                                        teacher_repr,
++                                        position_mask=position_mask,
++                                        loss_agg_mode=loss_agg_mode,
++                                        num_layers=num_rep_layers,
++                                    )
++                                micro_batch_metrics["rep/unshuffled_loss"] = unshuffled.item() * loss_scale_factor
++                                seed = ((int(data.meta_info["global_steps"]) * 1009 + batch_idx) * 1009 + mb_idx) * 1009 + torch.distributed.get_rank()
++                                teacher_repr = shuffle_compact_positions(teacher_repr, position_mask, seed)
+                             rep_loss = multi_layer_normalized_mse_loss(
+                                 student_repr,
+                                 teacher_repr,
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 7b2c8d0..d68eec6 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -120,6 +120,7 @@ class ActorConfig(BaseConfig):
+         aux_grad_split_joint (bool): With aux_grad_split, the SATS and second-term gradients are each scaled to unit norm and summed, and the sum is scaled to 1/aux_grad_ratio of the policy gradient's norm, instead of scaling each term to the policy gradient's norm.
+         aux_grad_rep_weight (float): With aux_grad_split_joint, sats_value_relation and a rep term, the unit rep gradient is weighted this many times the unit sum of the SATS and value-relation gradients before that sum is balanced to the policy gradient.
+         aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
++        rep_target_shuffle (bool): Before the rep loss, permute each sequence's teacher targets over its valid compact positions (one seeded permutation shared by every layer), so the term keeps the targets and their norms but aligns them to other positions.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -217,6 +218,7 @@ class ActorConfig(BaseConfig):
+     aux_grad_split_joint: bool = False
+     aux_grad_rep_weight: float = 1.0
+     aux_domains: Optional[list[str]] = None
++    rep_target_shuffle: bool = False
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1
+-- 
+2.43.0
+

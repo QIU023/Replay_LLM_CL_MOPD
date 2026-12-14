@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Fri, 30 Oct 2026 13:31:25 +0000
+Subject: [PATCH] latent-mopd: a seeded random direction with a given cosine to
+ the policy gradient can stand in for the alignment gradient on replay steps
+
+---
+ verl/verl/trainer/ppo/ray_trainer.py |  3 +++
+ verl/verl/utils/aux_grad_balance.py  | 30 ++++++++++++++++++++++++++++
+ verl/verl/workers/actor/dp_actor.py  | 26 +++++++++++++++++++++---
+ verl/verl/workers/config/actor.py    |  2 ++
+ 4 files changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 1646249..ec6b672 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1191,6 +1191,9 @@ class RayPPOTrainer:
+                                 batch.meta_info["teacher_idx"] = teacher_domains.index(active_domain)
+                             batch.meta_info["use_sats_distillation"] = sats_active and retain_idx is None
+                             batch.meta_info["sats_active"] = sats_active
++                            batch.meta_info["aux_control_active"] = bool(self.config.actor_rollout_ref.actor.get("aux_grad_control_cos", None)) and (
++                                aux_domains is None or active_domain in aux_domains
++                            )
+                             sats_coef_by_domain = self.config.actor_rollout_ref.actor.get("sats_coef_by_domain", None)
+                             if sats_active and sats_coef_by_domain and active_domain is not None:
+                                 batch.meta_info["sats_coef"] = float(sats_coef_by_domain[active_domain])
+diff --git a/verl/verl/utils/aux_grad_balance.py b/verl/verl/utils/aux_grad_balance.py
+index 2b5a163..cf303c3 100644
+--- a/verl/verl/utils/aux_grad_balance.py
++++ b/verl/verl/utils/aux_grad_balance.py
+@@ -86,6 +86,36 @@ def term_metrics(metrics: dict, term: str) -> dict:
+     return {k.replace("aux", term): v for k, v in metrics.items() if "aux" in k}
+ 
+ 
++def synthetic_direction(params, main_grads, cos: float, seed: int, group=None) -> float:
++    """Set each parameter's gradient to its shard of the unit direction with cosine ``cos`` to the main gradient, whose orthogonal part is a seeded Gaussian, and return the cosine reached."""
++    if not -1.0 <= cos <= 1.0:
++        raise ValueError(f"target cosine must lie in [-1, 1], got {cos}")
++    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
++    noise = []
++    for i, m in enumerate(main_grads):
++        if m is None:
++            noise.append(None)
++            continue
++        gen = torch.Generator(device=m.device).manual_seed(seed * 1_000_003 + rank * 1009 + i)
++        noise.append(torch.randn(m.shape, generator=gen, device=m.device, dtype=torch.float32))
++    main_sq, noise_sq, dot = (v.item() for v in grad_stats(main_grads, noise, group=group))
++    if main_sq <= 0:
++        raise ValueError("the main gradient is zero")
++    main_norm, perp_norm, sin = main_sq**0.5, (noise_sq - dot * dot / main_sq) ** 0.5, (1.0 - cos * cos) ** 0.5
++    for p, m, z in zip(params, main_grads, noise):
++        if m is None:
++            if p.grad is not None:
++                p.grad.zero_()
++            continue
++        d = m.detach().float().mul(cos / main_norm).add_(z.sub_(m.detach().float(), alpha=dot / main_sq), alpha=sin / perp_norm)
++        if p.grad is None:
++            p.grad = d.to(m.dtype)
++        else:
++            p.grad.copy_(d)
++    check = grad_stats(main_grads, [p.grad for p in params], group=group)
++    return check[2].item() / (check[0].sqrt().item() * check[1].sqrt().item())
++
++
+ def combine_into_grads(params, main_grads, coef: float, main_scale: float = 1.0) -> None:
+     """Set each parameter's gradient to ``main_scale`` times its saved main gradient plus ``coef`` times its current (auxiliary) gradient, in place where both exist."""
+     for p, main in zip(params, main_grads):
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index d9ff43f..13635e9 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -31,7 +31,7 @@ from verl import DataProto
+ from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+ from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, unpad_input
+ from verl.utils.device import get_device_id, get_device_name
+-from verl.utils.aux_grad_balance import add_unit_to_grads, balance_coef, combine_into_grads, fold_into_main, grad_stats, stash_unit, term_metrics
++from verl.utils.aux_grad_balance import add_unit_to_grads, balance_coef, combine_into_grads, fold_into_main, grad_stats, stash_unit, synthetic_direction, term_metrics
+ from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
+ from verl.utils.profiler import GPUMemoryLogger
+ from verl.utils.py_functional import append_to_dict
+@@ -984,6 +984,17 @@ class DataParallelPPOActor(BasePPOActor):
+         res_tensors["rm_scores"] = rm_scores
+         return DataProto.from_dict(tensors=res_tensors)
+ 
++    def _control_cos(self, path: str, step: int) -> float:
++        """Target cosine of ``step`` in the control schedule at ``path``."""
++        if getattr(self, "_control_schedule", None) is None:
++            import json
++
++            with open(path) as f:
++                self._control_schedule = {int(k): float(v) for k, v in json.load(f).items()}
++        if step not in self._control_schedule:
++            raise ValueError(f"no control cosine for step {step} in {path}")
++        return self._control_schedule[step]
++
+     def _optimizer_step(self):
+         assert self.config.grad_clip is not None
+ 
+@@ -1171,7 +1182,9 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+         aux_grad_ratio = float(self.config.get("aux_grad_ratio", 0) or 0)
+         aux_grad_probe_scale = float(self.config.get("aux_grad_probe_scale", 0) or 0)
+-        balance_aux = aux_grad_ratio > 0 and (use_rep_distillation or use_sats_distillation)
++        control_cos_path = self.config.get("aux_grad_control_cos", None)
++        control_active = bool(control_cos_path) and data.meta_info.get("aux_control_active", False)
++        balance_aux = aux_grad_ratio > 0 and (use_rep_distillation or use_sats_distillation or control_active)
+         if balance_aux:
+             if not isinstance(self.actor_module, FSDP):
+                 raise ValueError("aux_grad_ratio needs the FSDP1 actor")
+@@ -1179,6 +1192,8 @@ class DataParallelPPOActor(BasePPOActor):
+                 raise ValueError("aux_grad_ratio balances the policy loss against rep or SATS terms; att distillation and rep-only training are not supported")
+             if float(self.config.get("sats_balance_ratio", 0) or 0) > 0:
+                 raise ValueError("aux_grad_ratio and sats_balance_ratio are exclusive")
++            if control_active and (use_rep_distillation or use_sats_distillation or aux_grad_probe_scale > 0):
++                raise ValueError("aux_grad_control_cos replaces the rep and SATS terms and the probe; turn them off")
+             if any(int(self.config.get(k, 0) or 0) for k in ("rep_coef_decay_steps", "token_coef_ramp_steps", "sats_coef_decay_steps")):
+                 raise ValueError("aux_grad_ratio needs constant term weights: set the crossfade and decay steps to 0")
+         step_rep_distillation, step_sats_distillation = use_rep_distillation, use_sats_distillation
+@@ -1290,7 +1305,7 @@ class DataParallelPPOActor(BasePPOActor):
+                 params = [p for group in self.actor_optimizer.param_groups for p in group["params"]]
+                 main_grads = None
+ 
+-                phases = ("main", "sats", second_term) + ((third_term,) if third_term else ()) if split_aux else ("main", "aux") if balance_aux else (None,)
++                phases = ("main", "sats", second_term) + ((third_term,) if third_term else ()) if split_aux else ("main",) if control_active else ("main", "aux") if balance_aux else (None,)
+                 main_sq = None
+                 sats_unit = attn_unit = None
+                 # the rep targets reach the device only for the rep phase; .to() moves micro-batches in place, so earlier phases would keep every one resident
+@@ -1865,6 +1880,11 @@ class DataParallelPPOActor(BasePPOActor):
+                         micro_batch_metrics = {k: v for k, v in micro_batch_metrics.items() if k.startswith(("rep/", "sats/", "vrel/", "actor/rep", "actor/sats", "actor/vrel"))}
+                     append_to_dict(metrics, micro_batch_metrics)
+ 
++                if control_active:
++                    main_grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
++                    target = self._control_cos(control_cos_path, int(data.meta_info["global_steps"]))
++                    reached = synthetic_direction(params, main_grads, target, int(data.meta_info["global_steps"]), group=self.actor_module.process_group)
++                    append_to_dict(metrics, {"actor/control_target_cos": target, "actor/control_cos": reached})
+                 if balance_aux:
+                     if attn_unit is not None:
+                         attn_unit = [None if u is None else u.to(get_device_id()) for u in attn_unit]
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 7b2c8d0..7ef7a77 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -120,6 +120,7 @@ class ActorConfig(BaseConfig):
+         aux_grad_split_joint (bool): With aux_grad_split, the SATS and second-term gradients are each scaled to unit norm and summed, and the sum is scaled to 1/aux_grad_ratio of the policy gradient's norm, instead of scaling each term to the policy gradient's norm.
+         aux_grad_rep_weight (float): With aux_grad_split_joint, sats_value_relation and a rep term, the unit rep gradient is weighted this many times the unit sum of the SATS and value-relation gradients before that sum is balanced to the policy gradient.
+         aux_domains (list[str]): Domains whose batches get the rep and SATS terms; ``None`` keeps them on every batch.
++        aux_grad_control_cos (str): JSON file mapping a step to a target cosine. On the steps of ``aux_domains`` no rep or SATS term runs; a seeded random direction with that cosine to the policy gradient takes the place of the auxiliary gradient and is balanced by aux_grad_ratio.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -217,6 +218,7 @@ class ActorConfig(BaseConfig):
+     aux_grad_split_joint: bool = False
+     aux_grad_rep_weight: float = 1.0
+     aux_domains: Optional[list[str]] = None
++    aux_grad_control_cos: Optional[str] = None
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1
+-- 
+2.43.0
+

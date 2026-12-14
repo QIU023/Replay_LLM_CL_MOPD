@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Wed, 21 Oct 2026 00:38:48 +0000
+Subject: [PATCH 28/33] latent-mopd: the multi-layer rep loss unbinds its
+ layers and the actor drops the repr references before backward
+
+Indexing one layer of the stacked (B, L, k, D) student repr made each layer's backward allocate a zero
+tensor of the whole stacked size, the actor kept the teacher copy alive through backward, and the
+alignment metrics built an autograd graph nobody used. Loss and gradients are bitwise identical.
+---
+ verl/verl/utils/rep_distillation.py | 12 +++++++-----
+ verl/verl/workers/actor/dp_actor.py |  5 +++++
+ 2 files changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/verl/verl/utils/rep_distillation.py b/verl/verl/utils/rep_distillation.py
+index a435605..621d8df 100644
+--- a/verl/verl/utils/rep_distillation.py
++++ b/verl/verl/utils/rep_distillation.py
+@@ -615,22 +615,23 @@ def multi_layer_normalized_mse_loss(
+         student_repr, teacher_repr = align_teacher_layers_to_student(student_repr, teacher_repr)
+         num_layers = student_repr.size(1)
+     if num_layers is not None and num_layers > 1:
++        # unbind, not per-layer indexing: each indexing backward allocates a zero tensor of the whole stacked size
+         if student_repr.dim() == 4:
+             layer_losses = [
+                 normalized_mse_loss(
+-                    student_repr[:, layer_idx],
+-                    teacher_repr[:, layer_idx],
++                    student_layer,
++                    teacher_layer,
+                     position_mask=position_mask,
+                     loss_agg_mode=loss_agg_mode,
+                 )
+-                for layer_idx in range(num_layers)
++                for student_layer, teacher_layer in zip(student_repr.unbind(1), teacher_repr.unbind(1))
+             ]
+             return torch.stack(layer_losses).mean()
+ 
+         if student_repr.dim() == 3:
+             layer_losses = [
+-                normalized_mse_loss(student_repr[:, layer_idx], teacher_repr[:, layer_idx])
+-                for layer_idx in range(num_layers)
++                normalized_mse_loss(student_layer, teacher_layer)
++                for student_layer, teacher_layer in zip(student_repr.unbind(1), teacher_repr.unbind(1))
+             ]
+             return torch.stack(layer_losses).mean()
+ 
+@@ -682,6 +683,7 @@ def _masked_tensor_mean(tensor: torch.Tensor, position_mask: torch.Tensor | None
+     return verl_F.masked_mean(tensor, position_mask)
+ 
+ 
++@torch.no_grad()
+ def compute_rep_alignment_metrics(
+     student_repr: torch.Tensor,
+     teacher_repr: torch.Tensor,
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index a7b20c6..cc4951b 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1677,6 +1677,11 @@ class DataParallelPPOActor(BasePPOActor):
+                             # Backward-compatible aliases used in earlier logs.
+                             micro_batch_metrics["rep/norm_mse"] = micro_batch_metrics["rep/subspace_mse"]
+                             micro_batch_metrics["rep/cosine_similarity"] = micro_batch_metrics["rep/subspace_cosine"]
++                            # drop the (B, L, k, D) student and teacher references so backward does not keep the teacher copy
++                            del student_repr, teacher_repr
++                            student_repr_from_forward = None
++                            micro_batch.batch.pop("teacher_last_hidden_repr", None)
++                            model_inputs.pop("teacher_last_hidden_repr", None)
+                             micro_batch_metrics["actor/rep_loss"] = rep_loss.detach().item() * loss_scale_factor
+                             micro_batch_metrics["actor/rep_weighted_loss"] = (
+                                 rep_loss.detach().item() * rep_distillation_coef * loss_scale_factor

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 8 Oct 2026 10:20:31 +0000
+Subject: [PATCH 06/33] latent-mopd: skip the representation channel on steps
+ whose crossfade weight is zero
+
+Once the active teacher's clock reaches rep_coef_decay_steps, beta(u) = 0 and the latent term only multiplies zero. The trainer then turns use_rep_distillation off for that step (no teacher hidden states, no student representation, no rep metrics) and the actor follows meta_info. Same updates; on the A100 the first math step took 558 s with three-layer states and 234 s without (58% of the step).
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 3 +++
+ verl/verl/workers/actor/dp_actor.py  | 2 +-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 7714fe9..85e1a2e 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1135,6 +1135,9 @@ class RayPPOTrainer:
+                         )
+ 
+                     use_rep_distillation = self.config.actor_rollout_ref.actor.get("use_rep_distillation", False)
++                    rep_decay = int(self.config.actor_rollout_ref.actor.get("rep_coef_decay_steps", 0) or 0)
++                    if use_rep_distillation and active_domain is not None and 0 < rep_decay <= teacher_updates[active_domain]:
++                        use_rep_distillation = False
+                     use_att_distillation = self.config.actor_rollout_ref.actor.get("use_att_distillation", False)
+                     rep_distillation_only = self.config.actor_rollout_ref.actor.get("rep_distillation_only", False)
+                     reward_extra_infos_dict: dict[str, list] = {}
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 1b506fa..1155fec 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1108,7 +1108,7 @@ class DataParallelPPOActor(BasePPOActor):
+         self.actor_module.train()
+ 
+         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
+-        use_rep_distillation = self.config.get("use_rep_distillation", False)
++        use_rep_distillation = self.config.get("use_rep_distillation", False) and data.meta_info.get("use_rep_distillation", True)
+         use_att_distillation = self.config.get("use_att_distillation", False)
+         rep_distillation_only = self.config.get("rep_distillation_only", False)
+         rep_distillation_coef = self.config.get("rep_distillation_coef", 1.0)

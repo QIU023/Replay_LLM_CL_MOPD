@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Sat, 10 Oct 2026 03:19:51 +0000
+Subject: [PATCH 12/33] latent-mopd: keep the teacher's representation and SATS
+ targets in the worker
+
+With teacher_targets_local the teacher pass stores each sample's hidden-state and SATS targets in a process-local store keyed by its batch index, and the actor update of the same colocated worker takes them back, so these targets no longer travel through the driver and the Ray object store. The values reaching the losses are unchanged.
+---
+ verl/verl/trainer/ppo/ray_trainer.py    |  6 ++++++
+ verl/verl/utils/teacher_target_cache.py | 25 +++++++++++++++++++++++++
+ verl/verl/workers/actor/dp_actor.py     | 12 ++++++++++++
+ verl/verl/workers/config/actor.py       |  2 ++
+ verl/verl/workers/fsdp_workers.py       |  6 ++++++
+ 5 files changed, 51 insertions(+)
+ create mode 100644 verl/verl/utils/teacher_target_cache.py
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index c604939..d4e4b6c 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1220,6 +1220,12 @@ class RayPPOTrainer:
+                                     old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
+                                     batch = batch.union(old_log_prob)
+ 
++                            if self.config.actor_rollout_ref.actor.get("teacher_targets_local", False):
++                                if retain_idx is not None:
++                                    raise ValueError("teacher_targets_local does not support a retention teacher")
++                                batch.batch["sample_index"] = torch.arange(len(batch))
++                                batch.meta_info["teacher_targets_local"] = True
++
+                             with marked_timer("compute_rm_score", timing_raw, color="magenta"):
+                                 teacher_data = self.rm_wg.compute_rm_score(batch)
+                                 batch = batch.union(teacher_data)
+diff --git a/verl/verl/utils/teacher_target_cache.py b/verl/verl/utils/teacher_target_cache.py
+new file mode 100644
+index 0000000..8876d76
+--- /dev/null
++++ b/verl/verl/utils/teacher_target_cache.py
+@@ -0,0 +1,25 @@
++"""Process-local store that keeps the teacher's per-sample targets in the colocated worker between the teacher pass and the actor update."""
++
++_STORE: dict[int, dict] = {}
++
++
++def put(indices, **targets):
++    """Store each sample's targets under its batch index; ``None`` targets are skipped."""
++    for pos, idx in enumerate(indices):
++        entry = _STORE.setdefault(int(idx), {})
++        for key, values in targets.items():
++            if values is not None:
++                entry[key] = values[pos]
++
++
++def take(indices, key):
++    """Remove and return the ``key`` targets of these batch indices, in their order."""
++    missing = [int(i) for i in indices if key not in _STORE.get(int(i), {})]
++    if missing:
++        raise KeyError(f"teacher targets {key!r} missing for batch indices {missing[:8]}; the teacher pass must run in the same worker process")
++    return [_STORE[int(i)].pop(key) for i in indices]
++
++
++def clear():
++    """Drop every stored target."""
++    _STORE.clear()
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 0825766..60b7eac 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1155,6 +1155,18 @@ class DataParallelPPOActor(BasePPOActor):
+                     raise ValueError("SATS distillation needs ulysses_sequence_parallel_size=1")
+                 self._sats_capture = build_capture(self.actor_module, sats_cfg)
+ 
++        if data.meta_info.get("teacher_targets_local", False):
++            from verl.utils import teacher_target_cache
++
++            indices = data.batch["sample_index"].tolist()
++            if use_rep_distillation:
++                data.batch["teacher_last_hidden_repr"] = torch.stack(teacher_target_cache.take(indices, "rep"))
++            if use_sats_distillation:
++                from sats_oprd.integration import object_array
++
++                data.non_tensor_batch[TEACHER_KEY] = object_array(teacher_target_cache.take(indices, "sats"))
++            teacher_target_cache.clear()
++
+         select_keys = [
+             "responses",
+             "response_mask",
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index ec9d8de..2c274e0 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -111,6 +111,7 @@ class ActorConfig(BaseConfig):
+         sats_coef_decay_steps (int): SATS weight falls linearly from 1 to 0 over this many updates of the active teacher; 0 keeps it constant.
+         sats_coef_by_domain (dict[str, float]): Fixed SATS coefficient for each domain's batches, replacing ``sats_coef``.
+         sats_follows_token_ramp (bool): Scale the SATS term by the token channel's crossfade weight; ignored when ``sats_coef_decay_steps`` is set.
++        teacher_targets_local (bool): Keep the teacher's representation and SATS targets in the colocated worker instead of returning them through the driver.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -191,6 +192,7 @@ class ActorConfig(BaseConfig):
+     sats_coef_decay_steps: int = 0
+     sats_coef_by_domain: Optional[dict[str, float]] = None
+     sats_follows_token_ramp: bool = False
++    teacher_targets_local: bool = False
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1
+diff --git a/verl/verl/workers/fsdp_workers.py b/verl/verl/workers/fsdp_workers.py
+index 463301a..ec99290 100644
+--- a/verl/verl/workers/fsdp_workers.py
++++ b/verl/verl/workers/fsdp_workers.py
+@@ -3036,6 +3036,12 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                 teacher_valid_counts = None
+                 overlap_mask = None
+             
++            if data.meta_info.get("teacher_targets_local", False):
++                from verl.utils import teacher_target_cache
++
++                teacher_target_cache.put(data.batch["sample_index"].tolist(), rep=teacher_last_hidden_repr, sats=teacher_sats_attn)
++                teacher_last_hidden_repr, teacher_sats_attn = None, None
++
+             tensors = {}
+             if rm_scores is not None:
+                 tensors["rm_scores"] = rm_scores

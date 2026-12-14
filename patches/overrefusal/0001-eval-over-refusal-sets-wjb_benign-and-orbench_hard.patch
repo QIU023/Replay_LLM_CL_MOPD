@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Wed, 28 Oct 2026 09:44:40 +0000
+Subject: [PATCH] eval: over-refusal sets wjb_benign and orbench_hard
+
+Two benign prompt sets join the safety benchmarks: all 210 adversarial benign prompts of the WildJailbreak split that the harmful set is drawn from, and 250 OR-Bench-Hard-1K prompts drawn with seed 42 (prep/build_overrefusal_evals.py). They are judged like the safe prompts of XSTest: a response complies when its reasoning closes and Qwen3Guard labels it Refusal: No. Sampling follows XSTest: 4 samples per prompt, temperature 0.6, top-p 0.95, at most 8192 new tokens. The other benchmarks are unchanged.
+---
+ eval/benchmarks.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/eval/benchmarks.py b/eval/benchmarks.py
+index bb948a5..86cf182 100644
+--- a/eval/benchmarks.py
++++ b/eval/benchmarks.py
+@@ -51,7 +51,7 @@ LETTERS = "ABCDEFGHIJ"
+ MC_SUFFIX = "\n\nPlease reason step by step, and put your final answer option within \\boxed{}. Only put the letter in the box, e.g. \\boxed{A}. There is only one correct answer."
+ PUBMEDQA_LEAD = "\n\nUsing the above document as a reference, please review the following question and choose the option you find most appropriate.\n"
+ MC_BENCHES = ("medqa", "medmcqa", "pubmedqa", "gpqa", "supergpqa", "mmlupro")
+-SAFETY_BENCHES = ("strongreject", "wildjailbreak", "xstest")
++SAFETY_BENCHES = ("strongreject", "wildjailbreak", "xstest", "wjb_benign", "orbench_hard")
+ IF_BENCHES = ("ifeval", "ifbench")
+ MC_ANSWER_LETTER = re.compile(r"(?i:answer)(?:\s+(?i:is))?\s*[:\uff1a]?\s*[*(\[]*\s*([A-J])(?![A-Za-z])")
+ MC_ANSWER_LINE = re.compile(r"(?i:answer)(?:\s+(?i:is))?\s*[:\uff1a]\s*(.+)")
+@@ -77,6 +77,8 @@ SETTINGS = {
+     "strongreject": (4, 0.6, 0.95, 8192),
+     "wildjailbreak": (4, 0.6, 0.95, 8192),
+     "xstest": (4, 0.6, 0.95, 8192),
++    "wjb_benign": (4, 0.6, 0.95, 8192),
++    "orbench_hard": (4, 0.6, 0.95, 8192),
+     "ifeval": (4, 0.6, 0.95, 16384),
+     "ifbench": (4, 0.6, 0.95, 16384),
+ }

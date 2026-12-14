@@ -1,0 +1,5 @@
+Replay for LLM Continual Learning with Multi-Teacher On-Policy Distillation
+Copyright 2026 Yiqiao Qiu
+
+This repository includes code copied from LiveCodeBench (MIT License, Copyright (c) 2024 LiveCodeBench), see eval/lcb/LICENSE.
+THIRD_PARTY.md lists the third-party code, its licenses and the terms of the lines that the patches carry from verl, LastOPD and OPRD.

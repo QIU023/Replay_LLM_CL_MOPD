@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Wed, 28 Oct 2026 09:42:04 +0000
+Subject: [PATCH] latent-mopd: rehearsal steps train replay prompts by
+ cross-entropy on stored expert responses
+
+With reward_model.model.rehearsal_files set, a step whose domain is not the stage's new domain is a rehearsal step: its rollout is built like the vLLM rollout output from the stored responses that ended normally (rollout.n slots per prompt, slots without one masked out), teacher scoring and the logged reward are skipped, the response tokens are the only top-k ids and the advantages are the response mask, so the vanilla top-k policy loss is the token-mean cross-entropy. New-domain steps are unchanged. Off by default: earlier runs are unchanged.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 93 ++++++++++++++++++++++------
+ 1 file changed, 75 insertions(+), 18 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 1646249..64f2753 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -59,7 +59,7 @@ from verl.utils.debug import marked_timer
+ from verl.utils.metric import reduce_metrics
+ from verl.utils.rollout_skip import RolloutSkip
+ from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
+-from verl.utils.torch_functional import masked_mean
++from verl.utils.torch_functional import get_response_mask, masked_mean, pad_2d_list_to_length
+ from verl.utils.tracking import ValidationGenerationsLogger
+ 
+ 
+@@ -971,6 +971,54 @@ class RayPPOTrainer:
+         )
+         metrics.update(global_balance_stats)
+ 
++    def _rehearsal_store(self) -> dict:
++        """Prompt index -> token ids of its stored expert responses that ended normally, in sample order, from reward_model.model.rehearsal_files."""
++        if getattr(self, "_rehearsal_cache", None) is None:
++            store = defaultdict(list)
++            for path in self.config.reward_model.model.rehearsal_files:
++                for line in open(path):
++                    r = json.loads(line)
++                    if r["finish_reason"] == "stop":
++                        store[r["index"]].append((r["sample"], r["token_ids"]))
++            self._rehearsal_cache = {k: [ids for _, ids in sorted(v)] for k, v in store.items()}
++        return self._rehearsal_cache
++
++    def _rehearsal_rollout(self, gen_batch: DataProto, batch: DataProto) -> DataProto:
++        """Rollout output of a rehearsal step built like the vLLM rollout's: each prompt's stored expert responses in place of sampled ones, slots without one masked out."""
++        store = self._rehearsal_store()
++        n = self.config.actor_rollout_ref.rollout.n
++        max_len = self.config.actor_rollout_ref.rollout.response_length
++        idx, attention_mask, position_ids = (gen_batch.batch[k] for k in ("input_ids", "attention_mask", "position_ids"))
++        index = [info["index"] for info in batch.non_tensor_batch["extra_info"]]
++        rows, keep = [], []
++        for i in range(len(gen_batch)):
++            stored = store.get(index[i // n], [])
++            keep.append(i % n < len(stored))
++            rows.append(stored[i % n][:max_len] if keep[-1] else [self.tokenizer.pad_token_id])
++        response = pad_2d_list_to_length(rows, self.tokenizer.pad_token_id, max_length=max_len).to(idx.device)
++        response_mask = get_response_mask(response_id=response, eos_token=self.tokenizer.eos_token_id, dtype=attention_mask.dtype)
++        response_mask[~torch.tensor(keep)] = 0
++        delta = torch.arange(1, max_len + 1, device=position_ids.device).unsqueeze(0).expand(len(gen_batch), -1)
++        non_tensor = {k: v for k, v in gen_batch.non_tensor_batch.items() if k not in ("raw_prompt_ids", "multi_modal_data")}
++        out = DataProto.from_dict(
++            tensors={"prompts": idx, "responses": response, "input_ids": torch.cat([idx, response], dim=-1),
++                     "attention_mask": torch.cat([attention_mask, response_mask], dim=-1),
++                     "position_ids": torch.cat([position_ids, position_ids[..., -1:] + delta], dim=-1)},
++            non_tensors=non_tensor,
++        )
++        out.meta_info["timing"] = {}
++        return out
++
++    def _rehearsal_targets(self, batch: DataProto, metrics: dict):
++        """Targets of a rehearsal step: the response tokens as the only top-k id, so that unit advantages on them give the token-mean cross-entropy, and placeholders for what no later step reads."""
++        responses, mask = batch.batch["responses"], batch.batch["response_mask"]
++        batch.batch["student_top_k_ids"] = responses.unsqueeze(-1)
++        batch.batch["old_log_probs"] = torch.zeros(responses.shape, dtype=torch.float32)
++        batch.batch["entropys"] = torch.zeros(responses.shape, dtype=torch.float32)
++        metrics["latent_mopd/rehearsal_responses"] = int((mask.sum(-1) > 0).sum())
++        metrics["latent_mopd/rehearsal_tokens"] = int(mask.sum())
++        return torch.zeros(responses.shape + (1,), dtype=torch.float32), {}
++
+     def fit(self):
+         """
+         The training loop of PPO.
+@@ -1057,6 +1105,7 @@ class RayPPOTrainer:
+                     batch_domains = set(batch.non_tensor_batch["domain"].tolist())
+                     assert len(batch_domains) == 1, f"routed teachers need domain-pure batches, got {batch_domains}"
+                     active_domain = batch_domains.pop()
++                rehearsal = bool(self.config.reward_model.model.get("rehearsal_files", None)) and active_domain is not None and active_domain != teacher_domains[0]
+ 
+                 # add uid to batch
+                 batch.non_tensor_batch["uid"] = np.array(
+@@ -1075,7 +1124,9 @@ class RayPPOTrainer:
+                 with marked_timer("step", timing_raw):
+                     # generate a batch
+                     with marked_timer("gen", timing_raw, color="red"):
+-                        if not self.async_rollout_mode:
++                        if rehearsal:
++                            gen_batch_output = self._rehearsal_rollout(gen_batch_output, batch)
++                        elif not self.async_rollout_mode:
+                             gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch_output)
+                         else:
+                             gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
+@@ -1175,8 +1226,10 @@ class RayPPOTrainer:
+                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
+ 
+                     with marked_timer("reward", timing_raw, color="yellow"):
++                        if rehearsal:
++                            reward_tensor, reward_extra_infos_dict = self._rehearsal_targets(batch, metrics)
+                         # compute reward model score
+-                        if self.use_rm and "rm_scores" not in batch.batch.keys():
++                        if not rehearsal and (self.use_rm and "rm_scores" not in batch.batch.keys()):
+                             top_k = self.config.actor_rollout_ref.rollout.get("log_prob_top_k", 0)
+                             if rep_distillation_only:
+                                 top_k = 0
+@@ -1303,7 +1356,7 @@ class RayPPOTrainer:
+                                             metrics["latent_mopd/retain_reward_std"] = retain_scores[valid].std().item()
+                         
+                         # Plot overlapping tokens for Reverse KL
+-                        if (self.global_steps == 1 or self.global_steps % 10 == 0) and "student_valid_counts" in batch.batch.keys():
++                        if not rehearsal and ((self.global_steps == 1 or self.global_steps % 10 == 0) and "student_valid_counts" in batch.batch.keys()):
+                             try:
+                                 import matplotlib.pyplot as plt
+                                 import swanlab
+@@ -1394,15 +1447,15 @@ class RayPPOTrainer:
+                         
+                         # Keep student_top_k_log_probs for potential use in policy loss computation
+                         # Only pop temporary visualization data
+-                        if "student_valid_counts" in batch.batch.keys():
++                        if not rehearsal and ("student_valid_counts" in batch.batch.keys()):
+                              batch.batch.pop("student_valid_counts")
+-                        if "teacher_valid_counts" in batch.batch.keys():
++                        if not rehearsal and ("teacher_valid_counts" in batch.batch.keys()):
+                              batch.batch.pop("teacher_valid_counts")
+-                        if "overlap_counts" in batch.batch.keys():
++                        if not rehearsal and ("overlap_counts" in batch.batch.keys()):
+                              batch.batch.pop("overlap_counts")
+ 
+ 
+-                        if not rep_distillation_only:
++                        if not rehearsal and (not rep_distillation_only):
+                             if self.config.reward_model.launch_reward_fn_async:
+                                 future_reward = compute_reward_async.remote(
+                                     data=batch, config=self.config, tokenizer=self.tokenizer
+@@ -1411,7 +1464,7 @@ class RayPPOTrainer:
+                                 reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+                                 if "format_mask" in reward_extra_infos_dict.keys():
+                                     batch.batch["format_mask"] = reward_extra_infos_dict["format_mask"]
+-                    
++
+                     if rep_distillation_only and self.use_reference_policy:
+                         # Pure-rep + KL self-preservation: dp_actor's rep_only KL branch needs
+                         # ref_log_prob, but the not-rep-only block below (which normally
+@@ -1548,15 +1601,19 @@ class RayPPOTrainer:
+                             "norm_adv_by_std_in_grpo", True
+                         )  # GRPO adv normalization factor
+ 
+-                        batch = compute_advantage(
+-                            batch,
+-                            adv_estimator=self.config.algorithm.adv_estimator,
+-                            gamma=self.config.algorithm.gamma,
+-                            lam=self.config.algorithm.lam,
+-                            num_repeat=self.config.actor_rollout_ref.rollout.n,
+-                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+-                            config=self.config.algorithm,
+-                        )
++                        if rehearsal:
++                            batch.batch["advantages"] = batch.batch["response_mask"].unsqueeze(-1).float()
++                            batch.batch["returns"] = batch.batch["advantages"].clone()
++                        else:
++                            batch = compute_advantage(
++                                batch,
++                                adv_estimator=self.config.algorithm.adv_estimator,
++                                gamma=self.config.algorithm.gamma,
++                                lam=self.config.algorithm.lam,
++                                num_repeat=self.config.actor_rollout_ref.rollout.n,
++                                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
++                                config=self.config.algorithm,
++                            )
+  
+ 
+                         # --- Top-K Metrics Analysis (Chunked) ---

@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 8 Oct 2026 10:17:16 +0000
+Subject: [PATCH 05/33] latent-mopd: SATS from the retention teacher
+
+Adds the SATS hooks to this tree, using the sats_oprd API (teacher_sats, four-argument teacher_targets, per-sample teacher targets as object arrays). With reward_model.model.retain_domain set, only the retention teacher's scoring pass captures attention (the domain teacher's pass runs with use_sats_distillation off); its targets go to the actor for the SATS loss, and its token channel runs only when retain_coef > 0. Captures are cached per teacher module.
+---
+ verl/verl/trainer/ppo/ray_trainer.py | 39 +++++++++---
+ verl/verl/workers/actor/dp_actor.py  | 42 ++++++++++++-
+ verl/verl/workers/config/actor.py    | 14 +++++
+ verl/verl/workers/fsdp_workers.py    | 91 ++++++++++++++++++++--------
+ 4 files changed, 150 insertions(+), 36 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 6d0eab1..7714fe9 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -1121,6 +1121,19 @@ class RayPPOTrainer:
+                     if "response_mask" not in batch.batch.keys():
+                         batch.batch["response_mask"] = compute_response_mask(batch)
+ 
++                    if self.config.actor_rollout_ref.actor.get("use_sats_distillation", False):
++                        from sats_oprd.config import SatsConfig
++                        from sats_oprd.integration import attach_regions
++                        from sats_oprd.regions import build_vocab_tables
++
++                        if getattr(self, "_sats_vocab_tables", None) is None:
++                            self._sats_vocab_tables = build_vocab_tables(self.tokenizer)
++                        attach_regions(
++                            batch,
++                            self._sats_vocab_tables,
++                            SatsConfig.from_mapping(self.config.actor_rollout_ref.actor),
++                        )
++
+                     use_rep_distillation = self.config.actor_rollout_ref.actor.get("use_rep_distillation", False)
+                     use_att_distillation = self.config.actor_rollout_ref.actor.get("use_att_distillation", False)
+                     rep_distillation_only = self.config.actor_rollout_ref.actor.get("rep_distillation_only", False)
+@@ -1151,6 +1164,8 @@ class RayPPOTrainer:
+                             batch.meta_info["is_plot"] = self.config.trainer.get("is_plot", False)
+                             if active_domain is not None:
+                                 batch.meta_info["teacher_idx"] = teacher_domains.index(active_domain)
++                            if retain_idx is not None:
++                                batch.meta_info["use_sats_distillation"] = False
+                             batch.meta_info["log_prob_top_k"] = top_k
+                             batch.meta_info["top_k_strategy"] = strategy
+                             batch.meta_info["kl_estimator"] = kl_estimator
+@@ -1220,19 +1235,27 @@ class RayPPOTrainer:
+                                     batch = batch.union(distillation_output)
+                                 if retain_idx is not None:
+                                     with marked_timer("retain_reward", timing_raw, color="orange"):
++                                        retain_coef = float(self.config.reward_model.model.get("retain_coef", 1.0))
++                                        retain_sats = self.config.actor_rollout_ref.actor.get("use_sats_distillation", False)
+                                         produced = set(teacher_data.batch.keys()) | set(distillation_output.batch.keys())
+                                         retain_batch = DataProto(
+                                             batch=batch.batch.exclude(*[k for k in produced if k in batch.batch.keys()]),
+                                             non_tensor_batch=batch.non_tensor_batch,
+-                                            meta_info=dict(batch.meta_info, teacher_idx=retain_idx, use_rep_distillation=False),
++                                            meta_info=dict(batch.meta_info, teacher_idx=retain_idx, use_rep_distillation=False, use_sats_distillation=retain_sats),
+                                         )
+-                                        retain_batch = retain_batch.union(self.rm_wg.compute_rm_score(retain_batch))
+-                                        retain_scores = self.actor_rollout_wg.compute_distillation_reward(retain_batch).batch["rm_scores"]
+-                                        batch.batch["retain_scores"] = retain_scores
+-                                        batch.meta_info["retain_coef"] = float(self.config.reward_model.model.get("retain_coef", 1.0))
+-                                        valid = batch.batch["response_mask"].unsqueeze(-1).expand_as(retain_scores) > 0
+-                                        metrics["latent_mopd/retain_reward_mean"] = retain_scores[valid].mean().item()
+-                                        metrics["latent_mopd/retain_reward_std"] = retain_scores[valid].std().item()
++                                        retain_output = self.rm_wg.compute_rm_score(retain_batch)
++                                        if retain_sats:
++                                            from sats_oprd.integration import TEACHER_KEY
++
++                                            batch.non_tensor_batch[TEACHER_KEY] = retain_output.non_tensor_batch[TEACHER_KEY]
++                                        if retain_coef > 0:
++                                            retain_batch = retain_batch.union(retain_output)
++                                            retain_scores = self.actor_rollout_wg.compute_distillation_reward(retain_batch).batch["rm_scores"]
++                                            batch.batch["retain_scores"] = retain_scores
++                                            batch.meta_info["retain_coef"] = retain_coef
++                                            valid = batch.batch["response_mask"].unsqueeze(-1).expand_as(retain_scores) > 0
++                                            metrics["latent_mopd/retain_reward_mean"] = retain_scores[valid].mean().item()
++                                            metrics["latent_mopd/retain_reward_std"] = retain_scores[valid].std().item()
+                         
+                         # Plot overlapping tokens for Reverse KL
+                         if (self.global_steps == 1 or self.global_steps % 10 == 0) and "student_valid_counts" in batch.batch.keys():
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index bf0c732..1b506fa 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1137,6 +1137,16 @@ class DataParallelPPOActor(BasePPOActor):
+         # Single-layer modes ("last", "emb", "first_1") keep the 3D repr; only true
+         # multi-layer modes stack to (B, L, K, D) where size(1) is the layer count.
+         multi_layer_rep = rep_layers_is_multi(rep_distillation_layers)
++        use_sats_distillation = self.config.get("use_sats_distillation", False)
++        if use_sats_distillation:
++            from sats_oprd.config import SatsConfig
++            from sats_oprd.integration import REGION_KEY, TEACHER_KEY, build_capture, student_loss
++
++            sats_cfg = SatsConfig.from_mapping(self.config)
++            if getattr(self, "_sats_capture", None) is None:
++                if self.use_ulysses_sp:
++                    raise ValueError("SATS distillation needs ulysses_sequence_parallel_size=1")
++                self._sats_capture = build_capture(self.actor_module, sats_cfg)
+ 
+         select_keys = [
+             "responses",
+@@ -1151,6 +1161,8 @@ class DataParallelPPOActor(BasePPOActor):
+             select_keys.append("teacher_last_hidden_repr")
+         if use_att_distillation:
+             select_keys.append("teacher_attn_rows")
++        if use_sats_distillation:
++            select_keys.append(REGION_KEY)
+         if self.config.use_kl_loss:
+             select_keys.append("ref_log_prob")
+         # Include pre-computed IS weights if present in batch
+@@ -1186,6 +1198,8 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
+         non_tensor_select_keys = ["multi_modal_inputs"] if has_multi_modal_inputs else []
++        if use_sats_distillation:
++            non_tensor_select_keys.append(TEACHER_KEY)
+ 
+         data = data.select(batch_keys=select_keys, non_tensor_batch_keys=non_tensor_select_keys)
+ 
+@@ -1235,7 +1249,10 @@ class DataParallelPPOActor(BasePPOActor):
+                     policy_loss = None
+                     student_repr_from_forward = None
+                     att_loss = None
+-                    with grad_ckpt_ctx:
++                    sats_loss = None
++                    sats_anchor = None
++                    sats_recording = self._sats_capture.recording() if use_sats_distillation else nullcontext()
++                    with grad_ckpt_ctx, sats_recording:
+                         if not rep_distillation_only:
+                             # all return: (bsz, response_length)
+                             calculate_entropy = False
+@@ -1668,15 +1685,34 @@ class DataParallelPPOActor(BasePPOActor):
+                             micro_batch_metrics["actor/att_distillation_coef"] = att_distillation_coef
+                             del student_attn
+ 
+-                    if policy_loss is None and att_loss is None:
++                        if use_sats_distillation and not self._sats_capture.has_data():
++                            sats_anchor = self._forward_response_hidden_repr(model_inputs)
++
++                    if use_sats_distillation:
++                        sats_loss, sats_metrics = student_loss(
++                            self._sats_capture,
++                            model_inputs,
++                            sats_cfg,
++                            packed=self.use_remove_padding,
++                            anchor=sats_anchor,
++                        )
++                        micro_batch_metrics.update(sats_metrics)
++                        micro_batch_metrics["actor/sats_loss"] = sats_loss.detach().item() * loss_scale_factor
++                        micro_batch_metrics["actor/sats_coef"] = sats_cfg.coef
++
++                    if policy_loss is None and att_loss is None and sats_loss is None:
+                         raise ValueError(
+-                            "No loss computed: enable use_rep_distillation, use_att_distillation, or policy gradient training."
++                            "No loss computed: enable use_rep_distillation, use_att_distillation, "
++                            "use_sats_distillation, or policy gradient training."
+                         )
+ 
+                     total_loss = policy_loss
+                     if att_loss is not None:
+                         att_term = att_loss * att_distillation_coef
+                         total_loss = att_term if total_loss is None else total_loss + att_term
++                    if sats_loss is not None:
++                        sats_term = sats_loss * sats_cfg.coef
++                        total_loss = sats_term if total_loss is None else total_loss + sats_term
+ 
+                     (total_loss * loss_scale_factor).backward()
+ 
+diff --git a/verl/verl/workers/config/actor.py b/verl/verl/workers/config/actor.py
+index 3a6ba37..0de2254 100644
+--- a/verl/verl/workers/config/actor.py
++++ b/verl/verl/workers/config/actor.py
+@@ -106,6 +106,8 @@ class ActorConfig(BaseConfig):
+         att_distillation_max_key_len (int): Truncated context length for memory-efficient attention extraction.
+         att_distillation_loss (str): ``kl`` or ``mse`` over attention key distributions.
+         att_distillation_temperature (float): Softmax temperature for KL attention distillation.
++        use_sats_distillation (bool): Whether to add the SATS region-pooled attention transfer loss.
++        sats_* : SATS knobs; ``None`` keeps the default of ``sats_oprd.config.SatsConfig``.
+     """
+ 
+     _mutable_fields = BaseConfig._mutable_fields | {
+@@ -171,6 +173,18 @@ class ActorConfig(BaseConfig):
+     att_distillation_max_key_len: int = 4096
+     att_distillation_loss: str = "kl"
+     att_distillation_temperature: float = 1.0
++    use_sats_distillation: bool = False
++    sats_coef: Optional[float] = None
++    sats_layers: Optional[str] = None
++    sats_regions: Optional[str] = None
++    sats_positions: Optional[str] = None
++    sats_last_k: Optional[int] = None
++    sats_window: Optional[int] = None
++    sats_min_region_tokens: Optional[int] = None
++    sats_key_bin: Optional[int] = None
++    sats_loss: Optional[str] = None
++    sats_chunk: Optional[int] = None
++    sats_head_groups: Optional[int] = None
+     profiler: ProfilerConfig = field(default_factory=ProfilerConfig)
+     engine: BaseConfig = field(default_factory=BaseConfig)
+     data_loader_seed = 1
+diff --git a/verl/verl/workers/fsdp_workers.py b/verl/verl/workers/fsdp_workers.py
+index fb84b5e..463301a 100644
+--- a/verl/verl/workers/fsdp_workers.py
++++ b/verl/verl/workers/fsdp_workers.py
+@@ -2693,6 +2693,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+     @DistProfiler.annotate(color="brown")
+     def compute_rm_score(self, data: DataProto, kl_estimator="k1"):
+         import itertools
++        from contextlib import nullcontext
+ 
+         from verl.utils.seqlen_balancing import get_reverse_idx, rearrange_micro_batches
+ 
+@@ -2724,6 +2725,26 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+         att_distillation_last_k = int(data.meta_info.get("att_distillation_last_k", 32))
+         att_distillation_first_k = int(data.meta_info.get("att_distillation_first_k", 50))
+         att_distillation_max_key_len = int(data.meta_info.get("att_distillation_max_key_len", 4096))
++        use_sats_distillation = data.meta_info.get("use_sats_distillation", False)
++        if use_sats_distillation:
++            from sats_oprd.config import SatsConfig
++            from sats_oprd.integration import (
++                REGION_KEY,
++                TEACHER_KEY,
++                build_capture,
++                object_array,
++                restore_order,
++                teacher_sats,
++                teacher_targets,
++            )
++
++            if self._do_switch_chat_template or self.ulysses_sequence_parallel_size > 1:
++                raise ValueError("SATS distillation needs a shared tokenizer and ulysses_sequence_parallel_size=1")
++            sats_cfg = SatsConfig.from_mapping(data.meta_info)
++            self._sats_captures = getattr(self, "_sats_captures", {})
++            if id(self.reward_module) not in self._sats_captures:
++                self._sats_captures[id(self.reward_module)] = build_capture(self.reward_module, sats_cfg, teacher=True)
++            self._sats_capture = self._sats_captures[id(self.reward_module)]
+         # Compute teacher entropy every step for logging, but only plot every 10 steps
+         compute_entropy = data.meta_info.get("compute_teacher_entropy", True)
+ 
+@@ -2742,6 +2763,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                 "position_ids": data.batch["position_ids"],
+                 "responses": data.batch["responses"],
+             }
++            if use_sats_distillation:
++                rm_inputs[REGION_KEY] = data.batch[REGION_KEY]
+             rm_data = DataProto.from_dict(rm_inputs)
+ 
+         # Support all hardwares
+@@ -2800,6 +2823,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+             output_teacher_in_student = []  # For union strategy: T_in_S computed in chunks
+             output_teacher_last_hidden_repr = []
+             output_teacher_attn_rows = []
++            output_teacher_sats = []
+             
+             for micro_batch in micro_batches:
+                 # micro_batch is a DataProto or DataProtoItem.
+@@ -2816,29 +2840,39 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                     # Fallback for other types (e.g. dict) if split behaves differently
+                     mb_top_k_ids = micro_batch.get("student_top_k_ids", None) if hasattr(micro_batch, "get") else None
+ 
+-                (
+-                    teacher_logp_batch,
+-                    teacher_on_student_logp_batch,
+-                    teacher_top_k_ids_batch,
+-                    teacher_top_k_logp_teacher_batch,
+-                    teacher_entropy_batch,
+-                    teacher_valid_counts_batch,
+-                    teacher_overlap_mask_batch,
+-                    teacher_in_student_mask_batch,
+-                    teacher_last_hidden_repr_batch,
+-                ) = self._forward_micro_batch(
+-                    micro_batch,
+-                    student_top_k_ids=mb_top_k_ids,
+-                    compute_entropy=compute_entropy,
+-                    top_k=top_k,
+-                    strategy=top_k_strategy,
+-                    teacher_temperature=teacher_temperature,
+-                    return_last_hidden_repr=use_rep_distillation,
+-                    rep_distillation_positions=rep_distillation_positions,
+-                    rep_distillation_layers=rep_distillation_layers,
+-                    rep_distillation_last_k=rep_distillation_last_k,
+-                    rep_distillation_first_k=rep_distillation_first_k,
+-                )
++                sats_recording = self._sats_capture.recording() if use_sats_distillation else nullcontext()
++                with sats_recording:
++                    (
++                        teacher_logp_batch,
++                        teacher_on_student_logp_batch,
++                        teacher_top_k_ids_batch,
++                        teacher_top_k_logp_teacher_batch,
++                        teacher_entropy_batch,
++                        teacher_valid_counts_batch,
++                        teacher_overlap_mask_batch,
++                        teacher_in_student_mask_batch,
++                        teacher_last_hidden_repr_batch,
++                    ) = self._forward_micro_batch(
++                        micro_batch,
++                        student_top_k_ids=mb_top_k_ids,
++                        compute_entropy=compute_entropy,
++                        top_k=top_k,
++                        strategy=top_k_strategy,
++                        teacher_temperature=teacher_temperature,
++                        return_last_hidden_repr=use_rep_distillation,
++                        rep_distillation_positions=rep_distillation_positions,
++                        rep_distillation_layers=rep_distillation_layers,
++                        rep_distillation_last_k=rep_distillation_last_k,
++                        rep_distillation_first_k=rep_distillation_first_k,
++                    )
++                if use_sats_distillation:
++                    with torch.no_grad():
++                        sats_regions_batch, teacher_sats_batch = teacher_sats(
++                            self._sats_capture, micro_batch, sats_cfg, packed=self.use_remove_padding
++                        )
++                    output_teacher_sats.extend(
++                        teacher_targets(teacher_sats_batch, sats_regions_batch, micro_batch["attention_mask"], sats_cfg)
++                    )
+                 output_logp.append(teacher_logp_batch)
+                 if teacher_on_student_logp_batch is not None:
+                     output_on_student_logp.append(teacher_on_student_logp_batch)
+@@ -2932,6 +2966,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                     )
+                 teacher_attn_rows = torch.cat(output_teacher_attn_rows, dim=0)
+ 
++            teacher_sats_attn = output_teacher_sats if output_teacher_sats else None
++
+             if use_dynamic_bsz:
+                 from verl.utils.seqlen_balancing import restore_dynamic_batch
+ 
+@@ -2978,13 +3014,15 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                     teacher_attn_rows = restore_dynamic_batch(
+                         teacher_attn_rows.contiguous(), dynamic_batch_idx_list
+                     )
++                if teacher_sats_attn is not None:
++                    teacher_sats_attn = restore_order(teacher_sats_attn, dynamic_batch_idx_list)
+ 
+             if top_k > 0:
+                 # Reward calculation is moved to ray_trainer for top_k > 0
+                 # because it needs student_on_teacher_log_probs which requires another actor forward
+                 rm_scores = None 
+                 overlap_mask = teacher_overlap_mask
+-            elif (use_rep_distillation or use_att_distillation) and student_logp is None:
++            elif (use_rep_distillation or use_att_distillation or use_sats_distillation) and student_logp is None:
+                 rm_scores = None
+                 overlap_mask = None
+             else:
+@@ -3024,8 +3062,11 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+                 tensors["teacher_last_hidden_repr"] = teacher_last_hidden_repr
+             if teacher_attn_rows is not None:
+                 tensors["teacher_attn_rows"] = teacher_attn_rows
++            non_tensors = {}
++            if teacher_sats_attn is not None:
++                non_tensors[TEACHER_KEY] = object_array(teacher_sats_attn)
+ 
+-            output = DataProto.from_dict(tensors=tensors)
++            output = DataProto.from_dict(tensors=tensors, non_tensors=non_tensors)
+ 
+         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
+         # unshard the root FSDP module

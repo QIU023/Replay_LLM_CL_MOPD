@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yiqiao Qiu <yiqiaoqiu@hotmail.com>
+Date: Thu, 8 Oct 2026 09:00:13 +0000
+Subject: [PATCH 01/33] latent-mopd: route teachers by domain, crossfade on
+ each teacher's clock, domain-std token advantages
+
+reward_model.model.paths lists one teacher per domain and reward_model.model.domains names them; the worker builds every teacher and switches to batch.meta_info['teacher_idx'] before scoring. Batches must be domain-pure (data column 'domain'). The trainer counts completed updates per teacher and passes the active teacher's count as crossfade_u, which replaces the actor's global step in the LastOPD crossfade, so alpha(u) = min(1, u/Tw) and beta(u) = max(0, 1 - u/Tw) follow each teacher's own clock. The token_reward_domain_std estimator divides each domain's top-k token rewards by the sample standard deviation of its valid entries (floor 1e-6, no mean subtraction, single entries unscaled).
+---
+ verl/verl/trainer/ppo/core_algos.py  | 25 +++++++++++++++++++++++++
+ verl/verl/trainer/ppo/ray_trainer.py | 23 ++++++++++++++++++++++-
+ verl/verl/workers/actor/dp_actor.py  |  5 ++++-
+ verl/verl/workers/fsdp_workers.py    | 13 ++++++++++---
+ 4 files changed, 61 insertions(+), 5 deletions(-)
+
+diff --git a/verl/verl/trainer/ppo/core_algos.py b/verl/verl/trainer/ppo/core_algos.py
+index 5734eef..3ab7ea5 100644
+--- a/verl/verl/trainer/ppo/core_algos.py
++++ b/verl/verl/trainer/ppo/core_algos.py
+@@ -880,6 +880,31 @@ def compute_token_reward_direct_advantage(
+     return advantages, returns
+ 
+ 
++@register_adv_est("token_reward_domain_std")
++def compute_token_reward_domain_std_advantage(
++    token_level_rewards: torch.Tensor,
++    response_mask: torch.Tensor,
++    domain: Optional[np.ndarray] = None,
++    config: Optional[AlgoConfig] = None,
++    **kwargs,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Token-level rewards divided by the sample standard deviation of all valid entries of the same domain."""
++    with torch.no_grad():
++        mask = response_mask.unsqueeze(-1) if token_level_rewards.dim() == 3 else response_mask
++        advantages = token_level_rewards * mask
++        if domain is not None:
++            domain = np.asarray(domain)
++            valid = mask.expand_as(advantages) > 0
++            for name in np.unique(domain):
++                rows = torch.as_tensor(domain == name, device=advantages.device)
++                values = advantages[rows][valid[rows]]
++                if values.numel() >= 2:
++                    advantages[rows] = advantages[rows] / values.std().clamp_min(1e-6)
++        returns = advantages.clone()
++
++    return advantages, returns
++
++
+ @register_adv_est("token_reward_direct_plus_grpo")
+ def compute_token_reward_direct_plus_grpo_advantage(
+     token_level_rewards: torch.Tensor,
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 5ae9c8c..80c0d6b 100644
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -21,7 +21,7 @@ This trainer supports model-agonistic model initialization with huggingface
+ import json
+ import os
+ import uuid
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from copy import deepcopy
+ from dataclasses import dataclass, field
+ from pprint import pprint
+@@ -249,6 +249,8 @@ def compute_advantage(
+             "response_mask": data.batch["response_mask"],
+             "config": config,
+         }
++        if adv_estimator == "token_reward_domain_std":
++            adv_kwargs["domain"] = data.non_tensor_batch["domain"]
+         if "uid" in data.non_tensor_batch:  # optional
+             adv_kwargs["index"] = data.non_tensor_batch["uid"]
+         if "true_reward_score" in data.batch: # optional
+@@ -997,6 +999,11 @@ class RayPPOTrainer:
+         # load checkpoint before doing anything
+         self._load_checkpoint()
+ 
++        teacher_domains = list(self.config.reward_model.model.get("domains", None) or [])
++        teacher_updates = Counter()
++        for step in range(self.global_steps if teacher_domains else 0):
++            teacher_updates[self.train_dataset.dataframe[step * self.config.data.train_batch_size]["domain"]] += 1
++
+         # perform validation before training
+         # currently, we only support validation using the reward_function.
+         if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+@@ -1040,6 +1047,12 @@ class RayPPOTrainer:
+                     )
+                 batch: DataProto = DataProto.from_single_dict(batch_dict)
+ 
++                active_domain = None
++                if teacher_domains:
++                    batch_domains = set(batch.non_tensor_batch["domain"].tolist())
++                    assert len(batch_domains) == 1, f"routed teachers need domain-pure batches, got {batch_domains}"
++                    active_domain = batch_domains.pop()
++
+                 # add uid to batch
+                 batch.non_tensor_batch["uid"] = np.array(
+                     [str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object
+@@ -1131,6 +1144,8 @@ class RayPPOTrainer:
+ 
+                             batch.meta_info["global_steps"] = self.global_steps
+                             batch.meta_info["is_plot"] = self.config.trainer.get("is_plot", False)
++                            if active_domain is not None:
++                                batch.meta_info["teacher_idx"] = teacher_domains.index(active_domain)
+                             batch.meta_info["log_prob_top_k"] = top_k
+                             batch.meta_info["top_k_strategy"] = strategy
+                             batch.meta_info["kl_estimator"] = kl_estimator
+@@ -2322,7 +2337,13 @@ class RayPPOTrainer:
+                         with marked_timer("update_actor", timing_raw, color="red"):
+                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                             batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
++                            if active_domain is not None:
++                                batch.meta_info["crossfade_u"] = teacher_updates[active_domain]
++                                metrics["latent_mopd/teacher_idx"] = teacher_domains.index(active_domain)
++                                metrics["latent_mopd/crossfade_u"] = teacher_updates[active_domain]
+                             actor_output = self.actor_rollout_wg.update_actor(batch)
++                            if active_domain is not None:
++                                teacher_updates[active_domain] += 1
+                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                         metrics.update(actor_output_metrics)
+                         if use_rep_distillation:
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index 72142dd..bf0c732 100644
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -1100,7 +1100,10 @@ class DataParallelPPOActor(BasePPOActor):
+     @GPUMemoryLogger(role="dp actor", logger=logger)
+     def update_policy(self, data: DataProto):
+         # LastOPD crossfade: one update_policy call = one training step; drives the schedule below
+-        self._sched_step = getattr(self, "_sched_step", -1) + 1
++        if "crossfade_u" in data.meta_info:
++            self._sched_step = int(data.meta_info["crossfade_u"])
++        else:
++            self._sched_step = getattr(self, "_sched_step", -1) + 1
+         # make sure we are in training mode
+         self.actor_module.train()
+ 
+diff --git a/verl/verl/workers/fsdp_workers.py b/verl/verl/workers/fsdp_workers.py
+index 2aa8880..fb84b5e 100644
+--- a/verl/verl/workers/fsdp_workers.py
++++ b/verl/verl/workers/fsdp_workers.py
+@@ -1720,14 +1720,14 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+             self.config.micro_batch_size //= torch.distributed.get_world_size()
+             self.config.micro_batch_size_per_gpu = self.config.micro_batch_size
+ 
+-    def _build_model(self, config):
++    def _build_model(self, config, model_path=None):
+         # the following line is necessary
+         from torch.distributed.fsdp import CPUOffload
+         from transformers import AutoConfig, AutoModelForCausalLM
+ 
+         use_shm = config.model.get("use_shm", False)
+         # download the checkpoint from hdfs
+-        local_path = copy_to_local(config.model.path, use_shm=use_shm)
++        local_path = copy_to_local(model_path or config.model.path, use_shm=use_shm)
+ 
+         if self.config.model.input_tokenizer is None:
+             self._do_switch_chat_template = False
+@@ -1923,7 +1923,12 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+     def init_model(self):
+         # This is used to import external_lib into the huggingface systems
+         import_external_libs(self.config.model.get("external_lib", None))
+-        self.reward_module = self._build_model(config=self.config)
++        teacher_paths = self.config.model.get("paths", None)
++        if teacher_paths:
++            self.reward_modules = [self._build_model(config=self.config, model_path=path) for path in teacher_paths]
++            self.reward_module = self.reward_modules[0]
++        else:
++            self.reward_module = self._build_model(config=self.config)
+ 
+     def _forward_micro_batch(
+         self,
+@@ -2693,6 +2698,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
+ 
+         # Support all hardwares
+         data = data.to(get_device_id())
++        if data.meta_info.get("teacher_idx") is not None:
++            self.reward_module = self.reward_modules[int(data.meta_info["teacher_idx"])]
+ 
+         # Get student log probabilities from trajectories (optional for rep-only distillation)
+         student_logp = data.batch.get("old_log_probs")
