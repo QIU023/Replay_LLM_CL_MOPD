@@ -1,12 +1,64 @@
-# Replay for LLM Continual Learning with Multi-Teacher On-Policy Distillation
+<div align="center">
 
-This repository holds the code behind the paper "Replay for LLM Continual Learning with Multi-Teacher On-Policy Distillation". It trains a 1.5B student on five domains in sequence (logic, math, code, safety, instruction following) by on-policy distillation from one public expert per domain. It covers sequential distillation, replay toward the previous student with a shared budget or a fixed share per earlier domain, the alignment terms used on replay steps, recovery stages, joint MOPD and the other baselines of the paper. It also holds the evaluation on 14 benchmarks.
+# Replay for LLM Continual Learning<br/>with Multi-Teacher On-Policy Distillation
 
-The paper is on arXiv as [2611.02746](https://arxiv.org/abs/2611.02746). Configuration names and appendix references in this README follow its version 3, the version released with this code.
+**Yiqiao Qiu**
+
+[![arXiv](https://img.shields.io/badge/arXiv-2611.02746-b31b1b.svg)](https://arxiv.org/abs/2611.02746)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg?logo=python&logoColor=white)](requirements/train-freeze.txt)
+[![Built on LastOPD](https://img.shields.io/badge/built_on-LastOPD_0e4cbc6-6f42c1.svg)](https://github.com/Muyiiiii/LastOPD)
+
+[Overview](#overview) · [Method](#method) · [Results](#results) · [Setup](#setup) · [Training](#training) · [Evaluation](#evaluation) · [Citation](#citation)
+
+<img src="assets/regimes.png" width="96%" alt="Three ways to train one student from experts: replay inside each stage, snapshots kept to a final recovery, and joint MOPD">
+
+<sub><em>Three ways to train one student from experts E<sub>1</sub>, E<sub>2</sub>, E<sub>3</sub>. Orange dashed arrows: on-policy distillation from an expert or a stage snapshot. Blue dashed arrows: replay steps, on which the previous-stage student M<sub>k-1</sub> teaches the prompts of earlier domains.</em></sub>
+
+</div>
+
+## Overview
+
+Multi-teacher on-policy distillation (MOPD) distills several domain experts into one student, but it trains on all domains at once, so every expert must be available at the same time. When capabilities arrive one after another, distilling the experts in sequence forgets the earlier domains, and pipelines that end with a recovery stage store a snapshot after every stage. This repository holds the code of **replay toward the previous student**: inside every stage, prompts of earlier domains are replayed with the student of the previous stage as their teacher, so neither earlier experts nor stage snapshots are kept.
+
+* **Replay budget.** Shared among the earlier domains, or fixed at *b* replay steps per earlier domain and stage.
+* **Replay signal.** The token distribution alone (token), with the hidden-state term (+ hidden), or with all three alignment terms (+ all three): hidden states, region-pooled self-attention scores (SATS) and value relations, balanced to the token gradient by gradient norm.
+* **Baselines in the same code.** Sequential distillation (Seq), recovery from all stage snapshots, LwF-style OPD, rehearsal on stored expert responses, self-rehearsal, joint MOPD (also with mixed batches), weight merges, and the random-direction and shuffled-position controls.
+
+Experiments on 14 benchmarks show that, without storing any snapshot, replay toward the previous student closes most of the gap between sequential distillation and joint MOPD. With a large enough fixed replay share per earlier domain, it performs on par with recovery from all stored snapshots, and it stays within about one point of recovery under a second domain order and with larger experts that cannot be merged with the student.
+
+The student is DeepSeek-R1-Distill-Qwen-1.5B. It learns five domains in this order, each from one public expert:
+
+| Stage | Domain | Expert | Benchmarks |
+|:---:|---|---|---|
+| 1 | Logic | Nemotron-Research-Reasoning-Qwen-1.5B (v2) | BBH, Reasoning Gym (GYM), MuSR |
+| 2 | Math | JustRL-DeepSeek-1.5B | AIME 2024, AIME 2025, Minerva |
+| 3 | Code | Archer2.0-Code-1.5B-Preview | LiveCodeBench easy (LCB-e), MBPP, MBPP+ |
+| 4 | Safety | STAR1-R1-Distill-1.5B | StrongREJECT, WildJailbreak, XSTest |
+| 5 | Instruction following | UltraData-IF-1.5B | IFEval, IFBench |
+
+> [!NOTE]
+> The paper is on arXiv as [2611.02746](https://arxiv.org/abs/2611.02746). Configuration names and appendix references in this README follow its version 3, the version released with this code.
+
+## Method
+
+<p align="center"><img src="assets/framework.png" width="92%" alt="One stage of replay toward the previous student, with a new-domain step and a replay step"></p>
+
+<p align="center"><sub><em>Replay toward the previous student in stage k, drawn with the fixed share and all three alignment terms. New-domain steps distill the new expert E<sub>k</sub> into the student on its own rollouts. On a replay step the student answers a prompt of an earlier domain, and the frozen previous-stage student M<sub>k-1</sub> teaches on the same rollout through a token-level KL and the alignment terms; the auxiliary gradient is scaled to the norm of the token gradient before the optimizer step.</em></sub></p>
+
+## Results
+
+<p align="center"><img src="assets/teaser.png" width="96%" alt="Gain over sequential distillation in the 14-benchmark average after five stages"></p>
+
+<p align="center"><sub><em>Gain over sequential distillation (Seq) in the 14-benchmark average after five stages, by what is kept. Blue: only the previous model is kept (S1); orange: every stage snapshot is kept (S2). Dashed: joint MOPD with one domain per step; dotted: the same steps with the five domains mixed within every step. Values are means over three evaluation seeds and over three training runs, except Replay (b = 7, + all three) + Recovery and the dashed joint MOPD, trained once.</em></sub></p>
+
+<p align="center"><img src="assets/stages.png" width="88%" alt="Average over the learned domains after each stage"></p>
+
+<p align="center"><sub><em>Average over the domains learned so far after each stage (training seed 0, evaluation seed 0). Left: Seq and token-level replay with the shared budget and the fixed shares b = 3 and b = 7. Right: the alignment terms under the shared budget.</em></sub></p>
+
+## Repository layout
 
 Training runs on [LastOPD](https://github.com/Muyiiiii/LastOPD) at commit `0e4cbc6`, which is built on verl. The changes to LastOPD are kept as a `git am` patch series in `patches/`. `setup.sh` clones LastOPD and applies them.
-
-## Contents
 
 | Path | What it holds |
 |---|---|
@@ -20,6 +72,7 @@ Training runs on [LastOPD](https://github.com/Muyiiiii/LastOPD) at commit `0e4cb
 | `data/latent_mopd/` | Small inputs: the cosine schedules of the random-direction control, the head ranking of the WAAD regions, the rehearsal-step scales, the GYM evaluation set and the checksums of the derived data. Generated data also goes here and is ignored by git. |
 | `tests/` | Unit tests that run on CPU in the training environment. |
 | `requirements/` | Package versions of the two environments used for the paper's runs, which the setup scripts install. |
+| `assets/` | The figures of this README, rendered from the paper. |
 
 ## Hardware
 
